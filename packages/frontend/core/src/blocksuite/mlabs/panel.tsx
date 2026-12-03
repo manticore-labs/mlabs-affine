@@ -4,6 +4,8 @@ import { createRoot } from 'react-dom/client';
 import * as Y from 'yjs';
 
 import { isDocSyncNoteId, syncFrameworkDocNote } from './doc-sync';
+import { createBridgeMapPaintClient } from './map-paint-api';
+import { MapPaintBanner } from './map-paint-banner';
 import * as styles from './panel.css';
 import {
   answerIngestMessage,
@@ -1365,29 +1367,10 @@ export function DifySourcesPanel({
                   </div>
                 </>
               ) : (
-                <>
-                  <p className={styles.lead}>
-                    No hay mapa que pintar. El lienzo no muestra un cliente
-                    anterior. Lo que se dibuje tiene que salir del transcript o
-                    de una pregunta sobre lo que quedó poco claro.
-                  </p>
-                  <div className={styles.actions}>
-                    <Button
-                      variant="primary"
-                      disabled={actionBusy}
-                      loading={actionBusy}
-                      onClick={() =>
-                        notify.success({
-                          title: 'Mlabs Framework',
-                          message:
-                            'No hay mapa de este archivo. No se pinta un cliente anterior.',
-                        })
-                      }
-                    >
-                      Pintar
-                    </Button>
-                  </div>
-                </>
+                <MapPaintBanner
+                  mapId={engagementId}
+                  client={createBridgeMapPaintClient(FRAMEWORK, 'bridge-token', fetchImpl)}
+                />
               )}
             </section>
           </Tabs.Content>

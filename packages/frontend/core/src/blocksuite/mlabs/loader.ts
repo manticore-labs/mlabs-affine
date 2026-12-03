@@ -19,8 +19,7 @@ const builtins: MlabsCommandSpec[] = [
   },
   {
     name: '💬 Comentario Mlabs',
-    description:
-      'Enviar comentario / feedback de un nodo del árbol a Dify (RAG)',
+    description: 'Enviar un comentario de un nodo del árbol',
     endpoint: FRAMEWORK_ENDPOINT,
     showInSlashMenu: true,
   },

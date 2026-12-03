@@ -23,7 +23,8 @@ test('💬 Comentario Mlabs is visible in the slash menu', () => {
     command.name.startsWith('💬')
   );
   assert.ok(spec);
-  assert.match(spec.description, /Dify/i);
+  assert.match(spec.description, /comentario/i);
+  assert.doesNotMatch(spec.description, /Dify|FreeLLM/i);
 });
 
 test('dify-sources stays registered as a hidden alias', () => {

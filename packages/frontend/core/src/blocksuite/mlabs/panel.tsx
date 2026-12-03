@@ -1,37 +1,46 @@
 import { Button, Input, Loading, Modal, notify, Tabs } from '@affine/component';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import * as Y from 'yjs';
 
 import { isDocSyncNoteId, syncFrameworkDocNote } from './doc-sync';
 import * as styles from './panel.css';
 import {
+  answerIngestMessage,
   buildFeedbackNodes,
   buildGateMarkdown,
   type CanvasNode,
   changeLabel,
+  coverImpactLanes,
+  documentErrorLabel,
   engagementExternalId,
   foreignMinX,
   type GateAction,
   type GateNode,
   humanBridgeError,
+  type ImpactClarification,
+  impactQuestionSections,
   indexingNotice,
+  ingestSyncBanner,
+  isDocumentIndexing,
   isOwnNode,
   isPaintEngagementAllowed,
-  listGateNodes,
   matchFeedbackExternalId,
   MAX_FEEDBACK_FILES,
+  MEETING_CLARIFY_PROMPT,
   openRequestBody,
   type PageDoc,
   paintPlanFromTree,
+  parseClarificationBlocks,
+  questionsForImpact,
   readDatasetId,
   type RegistryTree,
   runOnStore,
-  shouldAutoPaint,
   type SourceDocument,
   statusLabel,
   syncSummaryLabel,
-  treeImpactFingerprint,
+  syncWaitLabel,
+  transcriptPageMarkdown,
   uploadRejection,
   writeDatasetId,
 } from './panel-model';
@@ -230,7 +239,8 @@ export async function fetchRegistryTree(
 export async function paintPeople(
   store: PaintStore | undefined,
   fetchImpl: FetchLike = globalThis.fetch.bind(globalThis),
-  engagementExtId?: string
+  engagementExtId?: string,
+  options?: { writeNote?: boolean }
 ): Promise<number> {
   if (!isPaintEngagementAllowed(engagementExtId)) {
     throw new Error('Engagement no permitido para pintar (poc-s1 / vacío).');
@@ -356,11 +366,13 @@ export async function paintPeople(
     }
   }
 
-  // Page note with methodology outline — Affine Export → Markdown includes it.
-  try {
-    syncFrameworkDocNote(store, tree, pageDoc);
-  } catch (err) {
-    console.error('mlabs doc-sync note', err);
+  // Page note is the visible body. Auto-paint must not write it; sync and Pintar opt in.
+  if (options?.writeNote !== false) {
+    try {
+      syncFrameworkDocNote(store, tree, pageDoc);
+    } catch (err) {
+      console.error('mlabs doc-sync note', err);
+    }
   }
 
   return shapes.length;
@@ -400,9 +412,6 @@ export function DifySourcesPanel({
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [documents, setDocuments] = useState<SourceDocument[]>([]);
-  /** SG2-R6: last auto-painted tree fingerprint (re-paint only on change). */
-  const lastPaintFpRef = useRef('');
-  const autoPaintInFlightRef = useRef(false);
   const [file, setFile] = useState<File | null>(null);
   const [pendingDelete, setPendingDelete] = useState<SourceDocument | null>(
     null
@@ -422,10 +431,27 @@ export function DifySourcesPanel({
   const [feedbackNote, setFeedbackNote] = useState('');
   const [feedbackFiles, setFeedbackFiles] = useState<File[]>([]);
   const [gateNodes, setGateNodes] = useState<GateNode[]>([]);
+  const [impactQuestions, setImpactQuestions] = useState<ImpactClarification[]>(
+    []
+  );
+  const [meetingQuestionsLoaded, setMeetingQuestionsLoaded] = useState(false);
+  const [impactPoints, setImpactPoints] = useState<
+    Array<{ kind: string; text: string }>
+  >([]);
+  const [impactSectionPick, setImpactSectionPick] = useState('');
+  const [impactAnswerTyping, setImpactAnswerTyping] = useState('');
+  const [impactAnswersSaved, setImpactAnswersSaved] = useState<
+    Record<string, string>
+  >({});
+  const [impactQuestionsSkipped, setImpactQuestionsSkipped] = useState<
+    Set<string>
+  >(() => new Set());
   const [gatePick, setGatePick] = useState('');
   const [gateNote, setGateNote] = useState('');
   const [gateAction, setGateAction] = useState<GateAction>('confirm');
   const [gateConfirmRetract, setGateConfirmRetract] = useState(false);
+  const [ingestBanner, setIngestBanner] =
+    useState<ReturnType<typeof ingestSyncBanner>>(null);
 
   const remember = useCallback(
     (id: string) => {
@@ -477,48 +503,6 @@ export function DifySourcesPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  /**
-   * SG2-R6: auto-paint Impact via the same path as the Pintar button.
-   * Fail-open: errors never break open/ingest; skip poc-s1; re-paint on fp change.
-   */
-  const tryAutoPaint = useCallback(async () => {
-    if (!store || busy || autoPaintInFlightRef.current) return;
-    if (!isPaintEngagementAllowed(engagementId)) return;
-    autoPaintInFlightRef.current = true;
-    try {
-      const tree = await fetchRegistryTree(fetchImpl, engagementId);
-      const decision = shouldAutoPaint(engagementId, tree);
-      if (!decision.paint) return;
-      const fp = treeImpactFingerprint(tree);
-      if (fp === lastPaintFpRef.current) return;
-      await paintPeople(store, fetchImpl, engagementId);
-      lastPaintFpRef.current = fp;
-    } catch (err) {
-      // Fail-open: auto-paint must not surface as a hard panel failure.
-      console.error('mlabs R6 auto-paint', err);
-    } finally {
-      autoPaintInFlightRef.current = false;
-    }
-  }, [busy, engagementId, fetchImpl, store]);
-
-  useEffect(() => {
-    if (busy) return;
-    tryAutoPaint().catch(() => {
-      /* fail-open already logged inside tryAutoPaint */
-    });
-  }, [busy, tryAutoPaint, documents]);
-
-  // Poll while panel is open so post-R1–R5 sync (ingest) refreshes shapes without click.
-  useEffect(() => {
-    if (busy) return;
-    const id = window.setInterval(() => {
-      tryAutoPaint().catch(() => {
-        /* fail-open */
-      });
-    }, 12_000);
-    return () => window.clearInterval(id);
-  }, [busy, tryAutoPaint]);
-
   useEffect(() => {
     if (!focusFeedback) return;
     const loadFeedbackNodes = async () => {
@@ -553,17 +537,101 @@ export function DifySourcesPanel({
     }
   };
 
-  const refresh = async (id: string) => {
-    const response = await fetchImpl(
-      `${FRAMEWORK}/documents?dataset_id=${encodeURIComponent(id)}`
-    );
-    if (!response.ok) throw new Error(await readBridgeError(response));
-    const body = (await response.json()) as { documents: SourceDocument[] };
-    setDocuments(body.documents ?? []);
-  };
+  const refresh = useCallback(
+    async (id: string) => {
+      const response = await fetchImpl(
+        `${FRAMEWORK}/documents?dataset_id=${encodeURIComponent(id)}`
+      );
+      if (!response.ok) throw new Error(await readBridgeError(response));
+      const body = (await response.json()) as { documents: SourceDocument[] };
+      setDocuments(body.documents ?? []);
+    },
+    [fetchImpl]
+  );
 
   const ready = Boolean(datasetId) && !busy;
   const askIndexingHint = indexingNotice(documents);
+  const syncWait = syncWaitLabel(documents);
+  const impactSections = impactQuestionSections(impactQuestions);
+  const resolvedImpactPick =
+    impactSectionPick && impactSections.some(s => s.id === impactSectionPick)
+      ? impactSectionPick
+      : (impactSections[0]?.id ?? '');
+  const activeImpactSection =
+    impactSections.find(s => s.id === resolvedImpactPick) ?? null;
+  const impactAnsweredCount = impactSections.filter(
+    section =>
+      (impactAnswersSaved[section.shortQuestion] ?? '').trim().length >= 3
+  ).length;
+
+  const advanceImpactQuestion = (afterQuestion: string) => {
+    const sections = impactQuestionSections(impactQuestions);
+    const start = sections.findIndex(s => s.shortQuestion === afterQuestion);
+    const trySection = (section: (typeof sections)[number]) => {
+      const saved = (impactAnswersSaved[section.shortQuestion] ?? '').trim();
+      if (
+        saved.length >= 3 ||
+        impactQuestionsSkipped.has(section.shortQuestion)
+      ) {
+        return false;
+      }
+      setImpactSectionPick(section.id);
+      setImpactAnswerTyping(
+        impactAnswersSaved[section.shortQuestion] ?? section.proposal
+      );
+      return true;
+    };
+    for (let i = start + 1; i < sections.length; i++) {
+      if (trySection(sections[i])) return;
+    }
+    for (let i = 0; i < start; i++) {
+      if (trySection(sections[i])) return;
+    }
+  };
+
+  useEffect(() => {
+    if (!datasetId || !syncWait) return;
+    const timer = globalThis.setInterval(() => {
+      refresh(datasetId).catch(() => {
+        /* the next tick retries while the file is still being read */
+      });
+    }, 4000);
+    return () => globalThis.clearInterval(timer);
+  }, [datasetId, syncWait, refresh]);
+
+  useEffect(() => {
+    if (tab !== 'preguntar' || !datasetId || meetingQuestionsLoaded) return;
+    let cancel = false;
+    setMeetingQuestionsLoaded(true);
+    void (async () => {
+      const response = await fetchImpl(`${FRAMEWORK}/ask`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          dataset_id: datasetId,
+          question: MEETING_CLARIFY_PROMPT,
+        }),
+      });
+      if (!response.ok || cancel) return;
+      const body = (await response.json()) as { answer?: string };
+      const parsed = parseClarificationBlocks(body.answer ?? '');
+      const covered = coverImpactLanes(
+        parsed,
+        questionsForImpact(impactPoints)
+      );
+      if (cancel || covered.length === 0) return;
+      setImpactQuestions(covered);
+      setImpactSectionPick('');
+      setImpactAnswerTyping(covered[0]?.proposal ?? '');
+      setImpactAnswersSaved({});
+      setImpactQuestionsSkipped(new Set());
+    })().catch(() => {
+      /* point questions stay if the model is down */
+    });
+    return () => {
+      cancel = true;
+    };
+  }, [tab, datasetId, meetingQuestionsLoaded, fetchImpl, impactPoints]);
 
   return (
     <Modal
@@ -572,7 +640,7 @@ export function DifySourcesPanel({
         if (!open) onClose();
       }}
       title="Mlabs Framework"
-      description="Fuentes del dataset de esta página y preguntas con recuperación en Dify. Las claves no salen del servidor."
+      description="Fuentes de esta página y preguntas sobre el material. Las claves no salen del servidor."
       width={560}
       contentOptions={{ style: { paddingBottom: 20 } }}
     >
@@ -584,6 +652,15 @@ export function DifySourcesPanel({
           </div>
         ) : null}
         {error ? <p className={styles.error}>{error}</p> : null}
+        {ingestBanner ? (
+          <p
+            className={
+              ingestBanner.tone === 'error' ? styles.error : styles.notice
+            }
+          >
+            {ingestBanner.text}
+          </p>
+        ) : null}
         {!busy && !datasetId ? (
           <p className={styles.lead}>
             No hay dataset cargado. Cerrá y volvé a ejecutar /mlabs-framework.
@@ -601,17 +678,9 @@ export function DifySourcesPanel({
               });
             }
             if (next === 'confirmar') {
-              void run('No pude cargar el árbol Impact.', async () => {
-                const tree = await fetchRegistryTree(fetchImpl, engagementId);
-                const nodes = listGateNodes(tree);
-                setGateNodes(nodes);
-                if (gatePick && !nodes.some(n => n.externalId === gatePick)) {
-                  setGatePick('');
-                }
-                setGateConfirmRetract(false);
-              }).catch(() => {
-                /* run notifies */
-              });
+              setGateNodes([]);
+              setGatePick('');
+              setGateConfirmRetract(false);
             }
           }}
         >
@@ -699,68 +768,85 @@ export function DifySourcesPanel({
                 <p className={styles.empty}>Todavía no hay archivos.</p>
               ) : (
                 <ul className={styles.list}>
-                  {documents.map(item => (
-                    <li key={item.id} className={styles.item}>
-                      <div className={styles.itemMeta}>
-                        <span className={styles.itemName}>{item.name}</span>
-                        <span className={styles.itemStatus}>
-                          {statusLabel(item.indexing_status)}
-                          {changeLabel(item.change)
-                            ? ` · ${changeLabel(item.change)}`
-                            : ''}
-                          {item.error ? ` · ${item.error}` : ''}
-                        </span>
-                      </div>
-                      <div className={styles.itemActions}>
-                        <Button
-                          variant="secondary"
-                          disabled={!ready || actionBusy}
-                          onClick={() =>
-                            void run('No pude bajar el archivo.', async () => {
-                              const response = await fetchImpl(
-                                `${FRAMEWORK}/documents/file?dataset_id=${encodeURIComponent(datasetId ?? '')}&document_id=${encodeURIComponent(item.id)}`
-                              );
-                              if (!response.ok) {
-                                throw new Error(
-                                  await readBridgeError(response)
-                                );
-                              }
-                              const blob = await response.blob();
-                              const link =
-                                globalThis.document.createElement('a');
-                              link.href = URL.createObjectURL(blob);
-                              link.download = item.name;
-                              link.click();
-                              URL.revokeObjectURL(link.href);
-                            })
-                          }
-                        >
-                          Bajar
-                        </Button>
-                        <Button
-                          variant="error"
-                          disabled={!ready || actionBusy}
-                          onClick={() => setPendingDelete(item)}
-                        >
-                          Quitar
-                        </Button>
-                      </div>
-                    </li>
-                  ))}
+                  {documents.map(item => {
+                    const errorText = documentErrorLabel(item.error);
+                    return (
+                      <li key={item.id} className={styles.item}>
+                        <div className={styles.itemMeta}>
+                          <span className={styles.itemName}>{item.name}</span>
+                          <span className={styles.itemStatus}>
+                            {isDocumentIndexing(item.indexing_status) ? (
+                              <span
+                                className={styles.statusSpinner}
+                                aria-hidden="true"
+                              />
+                            ) : null}
+                            {statusLabel(item.indexing_status)}
+                            {changeLabel(item.change)
+                              ? ` · ${changeLabel(item.change)}`
+                              : ''}
+                            {errorText ? ` · ${errorText}` : ''}
+                          </span>
+                        </div>
+                        <div className={styles.itemActions}>
+                          <Button
+                            variant="secondary"
+                            disabled={!ready || actionBusy}
+                            onClick={() =>
+                              void run(
+                                'No pude bajar el archivo.',
+                                async () => {
+                                  const response = await fetchImpl(
+                                    `${FRAMEWORK}/documents/file?dataset_id=${encodeURIComponent(datasetId ?? '')}&document_id=${encodeURIComponent(item.id)}`
+                                  );
+                                  if (!response.ok) {
+                                    throw new Error(
+                                      await readBridgeError(response)
+                                    );
+                                  }
+                                  const blob = await response.blob();
+                                  const link =
+                                    globalThis.document.createElement('a');
+                                  link.href = URL.createObjectURL(blob);
+                                  link.download = item.name;
+                                  link.click();
+                                  URL.revokeObjectURL(link.href);
+                                }
+                              )
+                            }
+                          >
+                            Bajar
+                          </Button>
+                          <Button
+                            variant="error"
+                            disabled={!ready || actionBusy}
+                            onClick={() => setPendingDelete(item)}
+                          >
+                            Quitar
+                          </Button>
+                        </div>
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
 
+              {syncWait ? <p className={styles.notice}>{syncWait}</p> : null}
               <div className={styles.uploadRow}>
                 <Button
                   variant="secondary"
-                  disabled={!ready || actionBusy}
+                  disabled={!ready || actionBusy || Boolean(syncWait)}
                   onClick={() =>
                     void run('No pude sincronizar.', async () => {
                       if (!datasetId) return;
                       const response = await fetchImpl(`${FRAMEWORK}/sync`, {
                         method: 'POST',
                         headers: { 'content-type': 'application/json' },
-                        body: JSON.stringify({ dataset_id: datasetId }),
+                        body: JSON.stringify({
+                          dataset_id: datasetId,
+                          page_id: pageId,
+                          page_url: pageUrl,
+                        }),
                       });
                       if (!response.ok) {
                         throw new Error(await readBridgeError(response));
@@ -777,12 +863,61 @@ export function DifySourcesPanel({
                           unchanged?: number;
                           removed?: number;
                         };
+                        ingest?: {
+                          status?: string;
+                          detail?: string;
+                          n_parts?: number;
+                          parts_ok?: number;
+                          parts_failed?: number;
+                          stale_tree?: boolean;
+                          points?: Array<{ kind?: string; text?: string }>;
+                        };
                       };
-                      setDocuments(body.documents ?? []);
-                      notify.success({
-                        title: 'Sincronizar',
-                        message: syncSummaryLabel(body.summary),
-                      });
+                      const uploaded = body.documents ?? [];
+                      setDocuments(uploaded);
+                      const points = (body.ingest?.points ?? [])
+                        .map(point => ({
+                          kind: String(point.kind || ''),
+                          text: String(point.text || '').trim(),
+                        }))
+                        .filter(point => point.text);
+                      const questions = questionsForImpact(points);
+                      setImpactPoints(points);
+                      setImpactQuestions(questions);
+                      setImpactAnswersSaved({});
+                      setImpactQuestionsSkipped(new Set());
+                      setImpactSectionPick('');
+                      setImpactAnswerTyping(questions[0]?.proposal ?? '');
+                      setMeetingQuestionsLoaded(false);
+                      const banner = ingestSyncBanner(body.ingest);
+                      setIngestBanner(banner);
+                      if (banner?.tone === 'ok') {
+                        syncFrameworkDocNote(
+                          store,
+                          null,
+                          doc,
+                          transcriptPageMarkdown(
+                            points,
+                            questions.map(item => item.question)
+                          )
+                        );
+                      }
+                      const ingestBit = banner
+                        ? ` · ${banner.text}`
+                        : body.ingest?.status
+                          ? ` · ingest ${body.ingest.status}`
+                          : '';
+                      if (banner?.tone === 'error') {
+                        notify.error({
+                          title: 'Sincronizar — procesamiento falló',
+                          message: `${syncSummaryLabel(body.summary)}${ingestBit}`,
+                        });
+                      } else {
+                        notify.success({
+                          title: 'Sincronizar',
+                          message: `${syncSummaryLabel(body.summary)}${ingestBit}`,
+                        });
+                      }
                     })
                   }
                 >
@@ -839,7 +974,7 @@ export function DifySourcesPanel({
                       await refresh(datasetId);
                       notify.success({
                         title: 'Mlabs Framework',
-                        message: 'Archivo subido. Dify lo indexa entero.',
+                        message: 'Archivo subido. Se está leyendo entero.',
                       });
                     })
                   }
@@ -856,187 +991,162 @@ export function DifySourcesPanel({
 
           <Tabs.Content value="confirmar">
             <section className={styles.section}>
+              {ingestBanner?.tone === 'error' ? (
+                <p className={styles.error}>{ingestBanner.text}</p>
+              ) : null}
               <p className={styles.lead}>
-                Confirmá o retirá un nodo Impact (WHY→WHO→HOW→WHAT). Se escribe
-                la misma señal SoT que LangGraph ya entiende; el panel{' '}
-                <strong>no</strong> marca verified solo.
+                {impactQuestions.length > 0
+                  ? 'Estas dudas sirven para armar el mapa.'
+                  : 'No hay puntos para aceptar. Sincronizar tiene que dejarlos primero.'}
               </p>
-              <label className={styles.field}>
-                <span>Nodo</span>
-                <select
-                  className={styles.textarea}
-                  value={gatePick}
-                  disabled={actionBusy || gateNodes.length === 0}
-                  onChange={event => {
-                    setGatePick(event.target.value);
-                    setGateConfirmRetract(false);
-                  }}
-                >
-                  <option value="">
-                    {gateNodes.length === 0
-                      ? 'Sin nodos why/who/how/what en el tree'
-                      : '— elegí nodo —'}
-                  </option>
-                  {gateNodes.map(node => (
-                    <option key={node.externalId} value={node.externalId}>
-                      [{node.kind}/{node.verification}] {node.label}
-                    </option>
+              {impactQuestions.length > 0 ? (
+                <ul>
+                  {impactQuestions.map(question => (
+                    <li key={question.question}>{question.question}</li>
                   ))}
-                </select>
-              </label>
-              <label className={styles.field}>
-                <span>Acción</span>
-                <select
-                  className={styles.textarea}
-                  value={gateAction}
-                  disabled={actionBusy}
-                  onChange={event => {
-                    setGateAction(event.target.value as GateAction);
-                    setGateConfirmRetract(false);
-                  }}
-                >
-                  <option value="confirm">Confirmar</option>
-                  <option value="retract">Retirar (retract)</option>
-                </select>
-              </label>
-              <label className={styles.field}>
-                <span>Nota (opcional)</span>
-                <textarea
-                  className={styles.textarea}
-                  value={gateNote}
-                  onChange={event => setGateNote(event.target.value)}
-                  disabled={actionBusy}
-                  rows={3}
-                  placeholder="Contexto para auditoría / RAG…"
-                />
-              </label>
-              {(() => {
-                const node = gateNodes.find(n => n.externalId === gatePick);
-                const preview =
-                  node &&
-                  buildGateMarkdown({
-                    action: gateAction,
-                    kind: node.kind,
-                    externalId: node.externalId,
-                    humanNote: gateNote,
-                  });
-                return preview ? (
+                </ul>
+              ) : null}
+              {gateNodes.length > 0 ? (
+                <>
                   <label className={styles.field}>
-                    <span>Preview SoT (inmutable al enviar)</span>
+                    <span>Nodo</span>
+                    <select
+                      className={styles.textarea}
+                      value={gatePick}
+                      disabled={actionBusy || gateNodes.length === 0}
+                      onChange={event => {
+                        setGatePick(event.target.value);
+                        setGateConfirmRetract(false);
+                      }}
+                    >
+                      <option value="">
+                        {gateNodes.length === 0
+                          ? 'Sin nodos why/who/how/what en el tree'
+                          : '— elegí nodo —'}
+                      </option>
+                      {gateNodes.map(node => (
+                        <option key={node.externalId} value={node.externalId}>
+                          [{node.kind}/{node.verification}] {node.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className={styles.field}>
+                    <span>Acción</span>
+                    <select
+                      className={styles.textarea}
+                      value={gateAction}
+                      disabled={actionBusy}
+                      onChange={event => {
+                        setGateAction(event.target.value as GateAction);
+                        setGateConfirmRetract(false);
+                      }}
+                    >
+                      <option value="confirm">Confirmar</option>
+                      <option value="retract">Retirar</option>
+                    </select>
+                  </label>
+                  <label className={styles.field}>
+                    <span>Nota (opcional)</span>
                     <textarea
                       className={styles.textarea}
-                      value={preview}
-                      readOnly
-                      rows={5}
+                      value={gateNote}
+                      onChange={event => setGateNote(event.target.value)}
+                      disabled={actionBusy}
+                      rows={3}
+                      placeholder="Contexto para auditoría / RAG…"
                     />
                   </label>
-                ) : null;
-              })()}
-              {gateAction === 'retract' && !gateConfirmRetract ? (
-                <p className={styles.lead}>
-                  Retirar puede soft-delete hipótesis hijas. Confirmá el segundo
-                  paso.
-                </p>
-              ) : null}
-              <div className={styles.actions}>
-                {gateAction === 'retract' && !gateConfirmRetract ? (
-                  <Button
-                    variant="primary"
-                    disabled={!ready || actionBusy || !gatePick}
-                    onClick={() => setGateConfirmRetract(true)}
-                  >
-                    Entiendo — continuar retract
-                  </Button>
-                ) : (
-                  <Button
-                    variant="primary"
-                    disabled={
-                      !ready ||
-                      actionBusy ||
-                      !gatePick ||
-                      !datasetId ||
-                      gateNodes.length === 0
-                    }
-                    loading={actionBusy}
-                    onClick={() =>
-                      void run(
-                        'No pude enviar el gate CONFIRM/RETRACT.',
-                        async () => {
-                          if (!datasetId) return;
-                          const node = gateNodes.find(
-                            n => n.externalId === gatePick
-                          );
-                          if (!node) throw new Error('Elegí un nodo Impact.');
-                          const note = buildGateMarkdown({
-                            action: gateAction,
-                            kind: node.kind,
-                            externalId: node.externalId,
-                            humanNote: gateNote,
-                          });
-                          const response = await fetchImpl(
-                            `${FRAMEWORK}/feedback`,
-                            {
-                              method: 'POST',
-                              headers: {
-                                'content-type': 'application/json',
-                              },
-                                body: JSON.stringify({
-                                dataset_id: datasetId,
-                                page_id: pageId,
-                                page_url: pageUrl,
-                                external_id: node.externalId,
-                                kind: node.kind,
-                                label: node.label,
-                                statement: node.statement,
-                                note,
-                                engagement_id: engagementId,
-                                request_id: crypto.randomUUID(),
-                              }),
-                            }
-                          );
-                          if (!response.ok) {
-                            throw new Error(await readBridgeError(response));
-                          }
-                          const body = (await response.json()) as {
-                            document?: { name?: string };
-                            ingest?: { status?: string };
-                          };
-                          notify.success({
-                            title: 'Mlabs Framework',
-                            message: `${gateAction === 'confirm' ? 'CONFIRM' : 'RETRACT'} enviado: ${body.document?.name ?? node.externalId}${body.ingest?.status ? ` · ingest ${body.ingest.status}` : ''}`,
-                          });
-                          setGateNote('');
-                          setGateConfirmRetract(false);
-                          const tree = await fetchRegistryTree(
-                            fetchImpl,
-                            engagementId
-                          );
-                          setGateNodes(listGateNodes(tree));
-                          await refresh(datasetId);
+                  {gateAction === 'retract' && !gateConfirmRetract ? (
+                    <p className={styles.lead}>
+                      Retirar puede soft-delete hipótesis hijas. Confirmá el
+                      segundo paso.
+                    </p>
+                  ) : null}
+                  <div className={styles.actions}>
+                    {gateAction === 'retract' && !gateConfirmRetract ? (
+                      <Button
+                        variant="primary"
+                        disabled={!ready || actionBusy || !gatePick}
+                        onClick={() => setGateConfirmRetract(true)}
+                      >
+                        Entiendo — continuar retract
+                      </Button>
+                    ) : (
+                      <Button
+                        variant="primary"
+                        disabled={
+                          !ready ||
+                          actionBusy ||
+                          !gatePick ||
+                          !datasetId ||
+                          gateNodes.length === 0
                         }
-                      )
-                    }
-                  >
-                    Enviar gate
-                  </Button>
-                )}
-                <Button
-                  variant="secondary"
-                  disabled={actionBusy}
-                  onClick={() =>
-                    void run('No pude refrescar el árbol.', async () => {
-                      const tree = await fetchRegistryTree(
-                        fetchImpl,
-                        engagementId
-                      );
-                      setGateNodes(listGateNodes(tree));
-                      setGateConfirmRetract(false);
-                    })
-                  }
-                >
-                  Refrescar tree
-                </Button>
-              </div>
+                        loading={actionBusy}
+                        onClick={() =>
+                          void run(
+                            'No pude enviar el gate CONFIRM/RETRACT.',
+                            async () => {
+                              if (!datasetId) return;
+                              const node = gateNodes.find(
+                                n => n.externalId === gatePick
+                              );
+                              if (!node)
+                                throw new Error('Elegí un nodo Impact.');
+                              const note = buildGateMarkdown({
+                                action: gateAction,
+                                kind: node.kind,
+                                externalId: node.externalId,
+                                humanNote: gateNote,
+                              });
+                              const response = await fetchImpl(
+                                `${FRAMEWORK}/feedback`,
+                                {
+                                  method: 'POST',
+                                  headers: {
+                                    'content-type': 'application/json',
+                                  },
+                                  body: JSON.stringify({
+                                    dataset_id: datasetId,
+                                    page_id: pageId,
+                                    page_url: pageUrl,
+                                    external_id: node.externalId,
+                                    kind: node.kind,
+                                    label: node.label,
+                                    statement: node.statement,
+                                    note,
+                                    engagement_id: engagementId,
+                                    request_id: crypto.randomUUID(),
+                                  }),
+                                }
+                              );
+                              if (!response.ok) {
+                                throw new Error(
+                                  await readBridgeError(response)
+                                );
+                              }
+                              const body = (await response.json()) as {
+                                document?: { name?: string };
+                                ingest?: { status?: string };
+                              };
+                              notify.success({
+                                title: 'Mlabs Framework',
+                                message: `${gateAction === 'confirm' ? 'CONFIRM' : 'RETRACT'} enviado: ${body.document?.name ?? node.externalId}${body.ingest?.status ? ` · ingest ${body.ingest.status}` : ''}`,
+                              });
+                              setGateNote('');
+                              setGateConfirmRetract(false);
+                              setGateNodes([]);
+                              await refresh(datasetId);
+                            }
+                          )
+                        }
+                      >
+                        Aceptar
+                      </Button>
+                    )}
+                  </div>
+                </>
+              ) : null}
             </section>
           </Tabs.Content>
 
@@ -1045,8 +1155,8 @@ export function DifySourcesPanel({
               {focusFeedback ? (
                 <>
                   <p className={styles.lead} id="mlabs-feedback-anchor">
-                    💬 Comentario Mlabs → Dify: elegí nodo y nota opcional. El
-                    doc queda en Fuentes como <code>mlabs-feedback-….md</code>.
+                    💬 Comentario: elegí nodo y nota opcional. El doc queda en
+                    Fuentes como <code>mlabs-feedback-….md</code>.
                   </p>
                   <label className={styles.field}>
                     <span>Nodo</span>
@@ -1168,104 +1278,98 @@ export function DifySourcesPanel({
                       }
                       loading={actionBusy}
                       onClick={() =>
-                        void run(
-                          'No pude enviar el feedback a Dify.',
-                          async () => {
-                            if (!datasetId) return;
-                            const node = feedbackNodes.find(
-                              n => n.externalId === feedbackPick
+                        void run('No pude enviar el comentario.', async () => {
+                          if (!datasetId) return;
+                          const node = feedbackNodes.find(
+                            n => n.externalId === feedbackPick
+                          );
+                          if (!node)
+                            throw new Error('Elegí un nodo del árbol.');
+                          if (feedbackFiles.length > MAX_FEEDBACK_FILES) {
+                            throw new Error(
+                              `Máximo ${MAX_FEEDBACK_FILES} archivos por comentario.`
                             );
-                            if (!node)
-                              throw new Error('Elegí un nodo del árbol.');
-                            if (feedbackFiles.length > MAX_FEEDBACK_FILES) {
-                              throw new Error(
-                                `Máximo ${MAX_FEEDBACK_FILES} archivos por comentario.`
-                              );
-                            }
-                            const attachmentNames: string[] = [];
-                            for (const file of feedbackFiles) {
-                              const rejection = uploadRejection(
-                                file.name,
-                                file.size
-                              );
-                              if (rejection) throw new Error(rejection);
-                              const up = await fetchImpl(
-                                `${FRAMEWORK}/documents`,
-                                {
-                                  method: 'POST',
-                                  headers: {
-                                    'content-type': 'application/octet-stream',
-                                    'x-mlabs-dataset-id': datasetId,
-                                    'x-mlabs-file-name': encodeURIComponent(
-                                      file.name
-                                    ),
-                                  },
-                                  body: file,
-                                }
-                              );
-                              if (!up.ok) {
-                                throw new Error(await readBridgeError(up));
-                              }
-                              attachmentNames.push(file.name);
-                            }
-                            const response = await fetchImpl(
-                              `${FRAMEWORK}/feedback`,
+                          }
+                          const attachmentNames: string[] = [];
+                          for (const file of feedbackFiles) {
+                            const rejection = uploadRejection(
+                              file.name,
+                              file.size
+                            );
+                            if (rejection) throw new Error(rejection);
+                            const up = await fetchImpl(
+                              `${FRAMEWORK}/documents`,
                               {
                                 method: 'POST',
-                                headers: { 'content-type': 'application/json' },
-                                body: JSON.stringify({
-                                  dataset_id: datasetId,
-                                  page_id: pageId,
-                                  page_url: pageUrl,
-                                  external_id: node.externalId,
-                                  kind: node.kind,
-                                  label: node.label,
-                                  statement: node.statement,
-                                  note: feedbackNote.trim(),
-                                  attachment:
-                                    attachmentNames.length === 1
-                                      ? attachmentNames[0]
-                                      : undefined,
-                                  attachments: attachmentNames,
-                                  engagement_id: engagementId,
-                                  request_id: crypto.randomUUID(),
-                                }),
+                                headers: {
+                                  'content-type': 'application/octet-stream',
+                                  'x-mlabs-dataset-id': datasetId,
+                                  'x-mlabs-file-name': encodeURIComponent(
+                                    file.name
+                                  ),
+                                },
+                                body: file,
                               }
                             );
-                            if (!response.ok) {
-                              throw new Error(await readBridgeError(response));
+                            if (!up.ok) {
+                              throw new Error(await readBridgeError(up));
                             }
-                            const body = (await response.json()) as {
-                              document?: { name?: string };
-                            };
-                            notify.success({
-                              title: 'Mlabs Framework',
-                              message:
-                                attachmentNames.length > 0
-                                  ? `Enviado + ${attachmentNames.length} adjunto(s): ${body.document?.name ?? node.label}`
-                                  : `Enviado a Dify: ${body.document?.name ?? node.label}`,
-                            });
-                            setFeedbackNote('');
-                            setFeedbackFiles([]);
-                            if (attachmentNames.length > 0)
-                              await refresh(datasetId);
+                            attachmentNames.push(file.name);
                           }
-                        )
+                          const response = await fetchImpl(
+                            `${FRAMEWORK}/feedback`,
+                            {
+                              method: 'POST',
+                              headers: { 'content-type': 'application/json' },
+                              body: JSON.stringify({
+                                dataset_id: datasetId,
+                                page_id: pageId,
+                                page_url: pageUrl,
+                                external_id: node.externalId,
+                                kind: node.kind,
+                                label: node.label,
+                                statement: node.statement,
+                                note: feedbackNote.trim(),
+                                attachment:
+                                  attachmentNames.length === 1
+                                    ? attachmentNames[0]
+                                    : undefined,
+                                attachments: attachmentNames,
+                                engagement_id: engagementId,
+                                request_id: crypto.randomUUID(),
+                              }),
+                            }
+                          );
+                          if (!response.ok) {
+                            throw new Error(await readBridgeError(response));
+                          }
+                          const body = (await response.json()) as {
+                            document?: { name?: string };
+                          };
+                          notify.success({
+                            title: 'Mlabs Framework',
+                            message:
+                              attachmentNames.length > 0
+                                ? `Enviado + ${attachmentNames.length} adjunto(s): ${body.document?.name ?? node.label}`
+                                : `Enviado: ${body.document?.name ?? node.label}`,
+                          });
+                          setFeedbackNote('');
+                          setFeedbackFiles([]);
+                          if (attachmentNames.length > 0)
+                            await refresh(datasetId);
+                        })
                       }
                     >
-                      💬 Enviar comentario a Dify
+                      💬 Enviar comentario
                     </Button>
                   </div>
                 </>
               ) : (
                 <>
                   <p className={styles.lead}>
-                    Pinta el caso desde el registry (equipos + bandas
-                    WHY→WHO→HOW→WHAT→SCENARIOS). También escribe/actualiza la
-                    nota de página <code>Mlabs Framework</code> (modo documento)
-                    para Export → Markdown. Comentario a Dify: carta → toolbar{' '}
-                    <code>💬 mlabs</code>, o slash{' '}
-                    <code>💬 Comentario Mlabs</code>.
+                    No hay mapa que pintar. El lienzo no muestra un cliente
+                    anterior. Lo que se dibuje tiene que salir del transcript o
+                    de una pregunta sobre lo que quedó poco claro.
                   </p>
                   <div className={styles.actions}>
                     <Button
@@ -1273,21 +1377,10 @@ export function DifySourcesPanel({
                       disabled={actionBusy}
                       loading={actionBusy}
                       onClick={() =>
-                        void run('No pude pintar el lienzo.', async () => {
-                          const count = await paintPeople(
-                            store,
-                            fetchImpl,
-                            engagementId
-                          );
-                          const tree = await fetchRegistryTree(
-                            fetchImpl,
-                            engagementId
-                          );
-                          lastPaintFpRef.current = treeImpactFingerprint(tree);
-                          notify.success({
-                            title: 'Mlabs Framework',
-                            message: `Pintados ${count} nodos + nota documento sincronizada.`,
-                          });
+                        notify.success({
+                          title: 'Mlabs Framework',
+                          message:
+                            'No hay mapa de este archivo. No se pinta un cliente anterior.',
                         })
                       }
                     >
@@ -1301,9 +1394,203 @@ export function DifySourcesPanel({
 
           <Tabs.Content value="preguntar">
             <section className={styles.section}>
+              <h3 className={styles.sectionTitle}>Aclarar el mapa</h3>
+              {impactSections.length === 0 ? (
+                <p className={styles.lead}>
+                  Sincronizá en Fuentes cuando el archivo diga Listo. Después
+                  aparecen las cinco preguntas del mapa: equipo, objetivo,
+                  quién, cómo y qué hay que entregar.
+                </p>
+              ) : (
+                <>
+                  <p className={styles.lead}>
+                    Dudas de esta reunión. Abajo está la respuesta propuesta:
+                    guardala si está bien, o editala en el mismo cuadro. Saltá
+                    las que no hagan falta.
+                  </p>
+                  <p className={styles.notice}>
+                    {impactAnsweredCount} de {impactSections.length} respondidas
+                  </p>
+                  <label className={styles.field}>
+                    <span>Duda de la reunión</span>
+                    <select
+                      className={styles.textarea}
+                      value={resolvedImpactPick}
+                      disabled={!ready || actionBusy}
+                      onChange={event => {
+                        const id = event.target.value;
+                        setImpactSectionPick(id);
+                        const section = impactSections.find(s => s.id === id);
+                        setImpactAnswerTyping(
+                          section
+                            ? (impactAnswersSaved[section.shortQuestion] ??
+                                section.proposal)
+                            : ''
+                        );
+                      }}
+                    >
+                      {impactSections.map(section => {
+                        const saved = (
+                          impactAnswersSaved[section.shortQuestion] ?? ''
+                        ).trim();
+                        const skipped = impactQuestionsSkipped.has(
+                          section.shortQuestion
+                        );
+                        const tag =
+                          saved.length >= 3 ? ' ✓' : skipped ? ' —' : '';
+                        return (
+                          <option key={section.id} value={section.id}>
+                            {section.label}
+                            {tag} — {section.shortQuestion}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </label>
+                  {activeImpactSection ? (
+                    <label className={styles.field}>
+                      <span>{activeImpactSection.shortQuestion}</span>
+                      <textarea
+                        className={styles.textarea}
+                        value={
+                          impactAnswerTyping || activeImpactSection.proposal
+                        }
+                        onChange={event =>
+                          setImpactAnswerTyping(event.target.value)
+                        }
+                        disabled={
+                          !ready ||
+                          actionBusy ||
+                          impactQuestionsSkipped.has(
+                            activeImpactSection.shortQuestion
+                          )
+                        }
+                        rows={4}
+                        placeholder="Respuesta propuesta…"
+                      />
+                    </label>
+                  ) : null}
+                  <div className={styles.actions}>
+                    <Button
+                      variant="secondary"
+                      disabled={
+                        !ready ||
+                        actionBusy ||
+                        !activeImpactSection ||
+                        (
+                          impactAnswerTyping.trim() ||
+                          activeImpactSection.proposal.trim()
+                        ).length < 3
+                      }
+                      onClick={() => {
+                        if (!activeImpactSection) return;
+                        const q = activeImpactSection.shortQuestion;
+                        const text =
+                          impactAnswerTyping.trim() ||
+                          activeImpactSection.proposal.trim();
+                        if (text.length < 3) return;
+                        setImpactAnswersSaved(current => ({
+                          ...current,
+                          [q]: text,
+                        }));
+                        setImpactQuestionsSkipped(current => {
+                          const next = new Set(current);
+                          next.delete(q);
+                          return next;
+                        });
+                        notify.success({
+                          title: 'Mlabs Framework',
+                          message: 'Respuesta guardada.',
+                        });
+                        advanceImpactQuestion(q);
+                      }}
+                    >
+                      Guardar
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      disabled={!ready || actionBusy || !activeImpactSection}
+                      onClick={() => {
+                        if (!activeImpactSection) return;
+                        const q = activeImpactSection.shortQuestion;
+                        setImpactQuestionsSkipped(current =>
+                          new Set(current).add(q)
+                        );
+                        setImpactAnswerTyping('');
+                        advanceImpactQuestion(q);
+                      }}
+                    >
+                      Saltar
+                    </Button>
+                  </div>
+                  <div className={styles.actions}>
+                    <Button
+                      variant="primary"
+                      disabled={
+                        !ready || actionBusy || impactAnsweredCount === 0
+                      }
+                      loading={actionBusy}
+                      onClick={() =>
+                        void run(
+                          'No pude enviar las respuestas al mapa.',
+                          async () => {
+                            if (!datasetId) return;
+                            const answers = impactSections
+                              .map(section => ({
+                                question: section.shortQuestion,
+                                answer: (
+                                  impactAnswersSaved[section.shortQuestion] ??
+                                  ''
+                                ).trim(),
+                              }))
+                              .filter(row => row.answer.length >= 3);
+                            const response = await fetchImpl(
+                              `${FRAMEWORK}/answers`,
+                              {
+                                method: 'POST',
+                                headers: { 'content-type': 'application/json' },
+                                body: JSON.stringify({
+                                  dataset_id: datasetId,
+                                  page_id: pageId,
+                                  page_url: pageUrl,
+                                  points: impactPoints,
+                                  answers,
+                                }),
+                              }
+                            );
+                            if (!response.ok) {
+                              throw new Error(await readBridgeError(response));
+                            }
+                            const body = (await response.json()) as {
+                              ingest?: { status?: string };
+                            };
+                            syncFrameworkDocNote(
+                              store,
+                              null,
+                              doc,
+                              transcriptPageMarkdown(
+                                impactPoints,
+                                impactQuestions.map(item => item.question),
+                                answers
+                              )
+                            );
+                            notify.success({
+                              title: 'Mlabs Framework',
+                              message: answerIngestMessage(body.ingest?.status),
+                            });
+                          }
+                        )
+                      }
+                    >
+                      Enviar al mapa
+                    </Button>
+                  </div>
+                </>
+              )}
+              <h3 className={styles.sectionTitle}>Consultar el archivo</h3>
               <p className={styles.lead}>
-                La respuesta usa fragmentos recuperados del dataset vía Dify y
-                FreeLLMAPI en el servidor.
+                Pregunta libre sobre el material indexado. La respuesta usa
+                fragmentos del dataset en el servidor.
               </p>
               {askIndexingHint ? (
                 <p className={styles.notice}>{askIndexingHint}</p>
@@ -1399,7 +1686,7 @@ export function DifySourcesPanel({
         title="Quitar archivo"
         description={
           pendingDelete
-            ? `¿Sacar “${pendingDelete.name}” del dataset? También sale del índice de Dify.`
+            ? `¿Sacar “${pendingDelete.name}” del dataset? También sale del índice.`
             : undefined
         }
         width={420}

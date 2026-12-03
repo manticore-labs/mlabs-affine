@@ -264,6 +264,366 @@ const DOC_SYNC_NOTE_KEY = 'doc_sync_note_id';
 /** H1 title of the Pintar-synced page note (export MD). */
 export const DOC_SYNC_TITLE = 'Mlabs Framework';
 
+export type TranscriptPoint = { kind: string; text: string };
+
+export type ImpactQuestionLane = 'z1' | 'why' | 'who' | 'how' | 'what' | '';
+
+export type ImpactClarification = {
+  question: string;
+  proposal: string;
+  lane: Exclude<ImpactQuestionLane, ''>;
+};
+
+export type ImpactQuestionSection = {
+  id: string;
+  label: string;
+  shortQuestion: string;
+  proposal: string;
+  lane: Exclude<ImpactQuestionLane, ''>;
+};
+
+/** Lane for a map clarification question (aligns with bridge answers.mjs). */
+export function impactQuestionLane(question: string): ImpactQuestionLane {
+  const text = question.toLowerCase();
+  if (text.includes('equipo') || text.includes('pertenece')) return 'z1';
+  if (text.includes('objetivo')) return 'why';
+  if (text.includes('quién') || text.includes('quien')) return 'who';
+  if (text.includes('cómo') || text.includes('como')) return 'how';
+  if (text.includes('entregar') || text.includes('validar')) return 'what';
+  return '';
+}
+
+const IMPACT_SECTION_LABEL: Record<Exclude<ImpactQuestionLane, ''>, string> = {
+  z1: 'Z1',
+  why: 'WHY',
+  who: 'WHO',
+  how: 'HOW',
+  what: 'WHAT',
+};
+
+const CLARIFY_NAME = '(?<!\\p{L})\\p{Lu}\\p{Ll}{2,}(?!\\p{L})';
+const CLARIFY_VERB =
+  'revisa|dijo|dice|comenta|trabaja|pide|pidi[oó]|propone|confirma|explica|presenta|hace|tiene|avisa|coordina|fue|fueron|estaba|estaban|cargaba|carg[oó]|asignad\\p{L}*';
+const PERSON_SKIP = new Set([
+  'Supervisora',
+  'Supervisor',
+  'Mlabs',
+  'Framework',
+  'Affine',
+]);
+const ORG_SKIP = new Set([
+  'TODO',
+  'ARCH',
+  'SME',
+  'IDEA',
+  'EXPERT',
+  'ACTION',
+  'CONSTRAINT',
+  'PREFERENCE',
+]);
+
+const IMPACT_LANE_ORDER = ['z1', 'why', 'who', 'how', 'what'] as const;
+
+/** Prompt for /ask: one meeting question per map module, with a proposed answer. */
+export const MEETING_CLARIFY_PROMPT = [
+  'Leé solo la reunión.',
+  'Hacé una pregunta por cada módulo, en este orden: Z1, WHY, WHO, HOW, WHAT.',
+  'Z1 es el equipo y a qué empresa pertenece cada persona.',
+  'WHY es el objetivo.',
+  'WHO es quién lo hace o a quién afecta.',
+  'HOW es cómo se hace.',
+  'WHAT es qué hay que entregar o validar.',
+  'Si el texto ya lo dice, la pregunta confirma esa frase. Si no está, la propuesta es: No queda dicho.',
+  'No inventes personas ni empresas. No preguntes por Affine.',
+  'Formato exacto, cinco bloques, sin texto extra:',
+  'MODULO: Z1',
+  'PREGUNTA: ¿…?',
+  'PROPUESTA: …',
+  'MODULO: WHY',
+  'PREGUNTA: ¿…?',
+  'PROPUESTA: …',
+  'MODULO: WHO',
+  'PREGUNTA: ¿…?',
+  'PROPUESTA: …',
+  'MODULO: HOW',
+  'PREGUNTA: ¿…?',
+  'PROPUESTA: …',
+  'MODULO: WHAT',
+  'PREGUNTA: ¿…?',
+  'PROPUESTA: …',
+].join('\n');
+
+function laneOrWho(question: string): Exclude<ImpactQuestionLane, ''> {
+  return impactQuestionLane(question) || 'who';
+}
+
+function laneFromModulo(text: string): Exclude<ImpactQuestionLane, ''> | '' {
+  const match = text.match(/MODULO:\s*(Z1|WHY|WHO|HOW|WHAT)/i);
+  const word = match?.[1]?.toLowerCase() ?? '';
+  if (
+    word === 'z1' ||
+    word === 'why' ||
+    word === 'who' ||
+    word === 'how' ||
+    word === 'what'
+  ) {
+    return word;
+  }
+  return '';
+}
+
+function firstLine(text: string): string {
+  return text.trim().split('\n')[0]?.trim() ?? '';
+}
+
+/** Blocks the model returns: MODULO / PREGUNTA / PROPUESTA. NINGUNA → empty. */
+export function parseClarificationBlocks(text: string): ImpactClarification[] {
+  const raw = text.trim();
+  if (/^NINGUNA\b/i.test(raw) && !/PREGUNTA\s*:/i.test(raw)) return [];
+  const chunks = raw.split(/PREGUNTA\s*:/i);
+  const preamble = chunks[0] ?? '';
+  let pending = laneFromModulo(preamble);
+  const items: ImpactClarification[] = [];
+  for (const part of chunks.slice(1)) {
+    const [questionRaw, rest = ''] = part.split(/PROPUESTA\s*:/i);
+    const question = firstLine(questionRaw);
+    const proposal = firstLine(rest);
+    const lane = pending || laneOrWho(question);
+    pending = laneFromModulo(rest);
+    if (question.length < 8 || proposal.length < 3) continue;
+    if (/¿Affine\b/i.test(question)) continue;
+    items.push({ question, proposal, lane });
+  }
+  return items.slice(0, 5);
+}
+
+/** One question per module. The model fills a lane; the page text fills the rest. */
+export function coverImpactLanes(
+  parsed: ImpactClarification[],
+  local: ImpactClarification[]
+): ImpactClarification[] {
+  return IMPACT_LANE_ORDER.flatMap(lane => {
+    const fromModel = parsed.find(
+      item => item.lane === lane && !/¿Affine\b/i.test(item.question)
+    );
+    const item = fromModel || local.find(row => row.lane === lane);
+    return item ? [item] : [];
+  });
+}
+
+/**
+ * Questions about people whose company the meeting did not state.
+ * Linked "Ana de Bagó" is skipped. A bare "Dino revisa…" is asked.
+ */
+export function clarificationsFromExcerpt(text: string): ImpactClarification[] {
+  const linked = new Set<string>();
+  const orgs = new Set<string>();
+  const linkRe = new RegExp(
+    `(${CLARIFY_NAME})\\s+(?:de|del)\\s+(${CLARIFY_NAME})`,
+    'gu'
+  );
+  for (const match of text.matchAll(linkRe)) {
+    linked.add(match[1] ?? '');
+    orgs.add(match[2] ?? '');
+  }
+  const parenRe = new RegExp(
+    `(${CLARIFY_NAME})\\s*\\(\\s*(${CLARIFY_NAME})\\s*\\)`,
+    'gu'
+  );
+  for (const match of text.matchAll(parenRe)) {
+    linked.add(match[1] ?? '');
+    orgs.add(match[2] ?? '');
+  }
+  const entreRe = new RegExp(
+    `entre\\s+(${CLARIFY_NAME})\\s+y\\s+(${CLARIFY_NAME})`,
+    'giu'
+  );
+  for (const match of text.matchAll(entreRe)) {
+    orgs.add(match[1] ?? '');
+    orgs.add(match[2] ?? '');
+  }
+  const capsRe = /(?<![\p{L}\p{N}])(\p{Lu}{3,})(?![\p{L}\p{N}])/gu;
+  for (const match of text.matchAll(capsRe)) {
+    const org = match[1] ?? '';
+    if (!ORG_SKIP.has(org)) orgs.add(org);
+  }
+  const verbRe = new RegExp(`(${CLARIFY_NAME})\\s+(?:${CLARIFY_VERB})`, 'u');
+  const people = new Map<string, string>();
+  for (const sentence of text.split(/\n+|(?<=[.!?])\s+/)) {
+    const match = sentence.match(verbRe);
+    const name = match?.[1] ?? '';
+    if (
+      !name ||
+      linked.has(name) ||
+      people.has(name) ||
+      PERSON_SKIP.has(name)
+    ) {
+      continue;
+    }
+    people.set(name, sentence.trim().replace(/\s+/g, ' '));
+  }
+  const named = [...orgs].filter(Boolean);
+  const long = named.filter(org => org.length >= 4);
+  const orgList = (long.length ? long : named).slice(0, 2);
+  const names = [...people.keys()].slice(0, 4);
+  const clip = (value: string, max = 180) => {
+    const clean = value.replace(/\s+/g, ' ').trim();
+    return clean.length <= max ? clean : `${clean.slice(0, max - 1)}…`;
+  };
+  const tagged = (label: string) =>
+    [
+      ...text.matchAll(
+        new RegExp(`(?:^|\\n)\\s*(?:[-*]\\s*)?${label}:\\s*(.+)`, 'gi')
+      ),
+    ]
+      .map(match => (match[1] ?? '').trim())
+      .filter(line => line.length >= 8);
+  const team =
+    names.length === 0
+      ? ''
+      : names.length === 1
+        ? names[0]
+        : `${names.slice(0, -1).join(', ')} y ${names[names.length - 1]}`;
+  const belong = names.length === 1 ? 'pertenece' : 'pertenecen';
+  const z1Question = !team
+    ? '¿Qué equipo participa y qué rol tiene cada persona?'
+    : orgList.length
+      ? `¿${team} ${belong} a ${orgList.join(' o a ')}?`
+      : `¿A qué equipo ${belong} ${team}?`;
+  const preferences = tagged('PREFERENCE/IDEA');
+  const experts = tagged('SME/EXPERT').filter(
+    line => !/supervisora|supervisor/i.test(line)
+  );
+  const constraints = tagged('CONSTRAINT/ARCH');
+  const actions = tagged('ACTION/TODO');
+  const whyText = preferences[0] ?? '';
+  const howText = constraints.slice(0, 2).join(' ');
+  const whatText = actions.slice(0, 2).join(' ');
+  const whoText = (experts.length ? experts : [...people.values()])
+    .slice(0, 3)
+    .join(' ');
+  return [
+    {
+      lane: 'z1',
+      question: z1Question,
+      proposal: names.length
+        ? clip([...people.values()].join(' '))
+        : 'No queda dicho qué equipo participa.',
+    },
+    {
+      lane: 'why',
+      question: whyText
+        ? `¿El objetivo es: ${clip(whyText, 120)}?`
+        : '¿Cuál es el objetivo de este trabajo, en una frase?',
+      proposal: whyText ? clip(whyText) : 'No queda dicho en la reunión.',
+    },
+    {
+      lane: 'who',
+      question: team
+        ? `¿Quién lo hace: ${team}?`
+        : '¿Quién lo hace o a quién afecta, según la reunión?',
+      proposal: whoText ? clip(whoText) : 'No queda dicho quién lo hace.',
+    },
+    {
+      lane: 'how',
+      question: howText
+        ? `¿Cómo se hace: ${clip(constraints[0] ?? '', 120)}?`
+        : '¿Cómo se hace, según lo que dijeron en la reunión?',
+      proposal: howText ? clip(howText) : 'No queda dicho cómo se hace.',
+    },
+    {
+      lane: 'what',
+      question: whatText
+        ? `¿Qué hay que validar o entregar: ${clip(actions[0] ?? '', 120)}?`
+        : '¿Qué hay que entregar o validar?',
+      proposal: whatText
+        ? clip(whatText)
+        : 'No queda dicho qué hay que entregar.',
+    },
+  ];
+}
+
+const INGEST_TAKEN = new Set([
+  'queued',
+  'accepted',
+  'ok',
+  'why_ready',
+  'who_ready',
+  'how_ready',
+  'what_ready',
+  'extracted',
+  'painted',
+]);
+
+/** What Preguntar says after Enviar. A repeat of the same text is not a failure. */
+export function answerIngestMessage(status: string | undefined): string {
+  if (INGEST_TAKEN.has(status || '')) {
+    return 'Respuestas enviadas. El mapa las toma como hipótesis.';
+  }
+  if (status === 'duplicate') return 'El mapa ya tenía estas respuestas.';
+  return 'Quedaron guardadas. El mapa no las tomó.';
+}
+
+/** Selector labels for the Preguntar tab. */
+export function impactQuestionSections(
+  questions: ImpactClarification[]
+): ImpactQuestionSection[] {
+  return questions.map((item, index) => ({
+    id: `${item.lane}-${index}`,
+    label: IMPACT_SECTION_LABEL[item.lane],
+    shortQuestion: item.question,
+    proposal: item.proposal,
+    lane: item.lane,
+  }));
+}
+
+/** Meeting doubts from the transcript points. Generic lane questions are not used. */
+export function questionsForImpact(
+  points: TranscriptPoint[]
+): ImpactClarification[] {
+  return clarificationsFromExcerpt(
+    points.map(point => `${point.kind}: ${point.text}`).join('\n')
+  );
+}
+
+/** Page body from the transcript. Never the lab directory. */
+export function transcriptPageMarkdown(
+  points: TranscriptPoint[],
+  questions: string[],
+  answers: Array<{ question: string; answer: string }> = []
+): string {
+  const lines = [`# ${DOC_SYNC_TITLE}`, '', '## Del transcript', ''];
+  if (points.length === 0) {
+    lines.push('Esta lectura no dejó puntos nuevos.', '');
+  } else {
+    for (const point of points) {
+      const kind = point.kind.trim() || 'PUNTO';
+      lines.push(`- **${kind}** ${point.text.trim()}`);
+    }
+    lines.push('');
+  }
+  lines.push('## Preguntas para el mapa', '');
+  lines.push(
+    'Dudas de esta reunión. Se responden en Preguntar. Se puede saltar alguna.',
+    ''
+  );
+  if (questions.length === 0) {
+    lines.push('No falta ninguna pregunta para armar el mapa.');
+  } else {
+    for (const question of questions) lines.push(`- ${question}`);
+  }
+  lines.push('');
+  const filled = answers.filter(row => row.answer.trim().length >= 3);
+  if (filled.length > 0) {
+    lines.push('## Respuestas', '');
+    for (const row of filled) {
+      lines.push(`- **${row.question.trim()}** ${row.answer.trim()}`);
+    }
+    lines.push('');
+  }
+  return lines.join('\n');
+}
+
 export type WhyIndicator = 'leading' | 'lagging';
 
 export type WhyDraft = {
@@ -463,10 +823,10 @@ export function frameworkMarkdownFromTree(
   lines.push('');
   lines.push(`_Generado por Pintar · ${stamp}_`);
   lines.push('');
-  lines.push('## EQUIPOS');
+  lines.push('## EQUIPOS (este documento)');
   lines.push('');
   lines.push(
-    '_Jerarquía: cada persona indica a quién reporta (`reports_to` del registry)._'
+    '_Personas vinculadas a esta página/engagement (no el directorio lab completo)._'
   );
   lines.push('');
 
@@ -585,38 +945,111 @@ export function frameworkMarkdownFromTree(
     lines.push('');
   }
 
-  for (const why of whyList) {
-    pushArtifact(why, '###', 'why');
-    const children = why.id ? (byParent.get(String(why.id)) ?? []) : [];
-    for (const who of children.filter(c => c.kind === 'who')) {
-      pushArtifact(who, '####', 'who');
-    }
-    for (const how of children.filter(c => c.kind === 'how')) {
-      pushArtifact(how, '#####', 'how');
-    }
-    for (const what of children.filter(c => c.kind === 'what')) {
-      pushArtifact(what, '######', 'what');
-      const scens = scenByParent.get(what.external_id) ?? [];
-      for (const sc of scens) {
-        const scLabel = sc.body?.label || sc.external_id;
-        const scRef = methRefs.get(normalizeExtId(sc.external_id));
-        lines.push(`**Scenario — ${scRef ? `${scRef} · ` : ''}${scLabel}**`);
+  const linkedImpact = new Set<string>();
+  const pushScenariosForWhat = (
+    what: NonNullable<RegistryTree['artifacts']>[number]
+  ) => {
+    const scens = scenByParent.get(what.external_id) ?? [];
+    for (const sc of scens) {
+      linkedImpact.add(sc.external_id);
+      const scLabel = sc.body?.label || sc.external_id;
+      const scRef = methRefs.get(normalizeExtId(sc.external_id));
+      lines.push(`**Scenario — ${scRef ? `${scRef} · ` : ''}${scLabel}**`);
+      lines.push('');
+      const body = String(sc.body?.statement ?? '').trim();
+      if (body) {
+        lines.push('```gherkin');
+        lines.push(body);
+        lines.push('```');
         lines.push('');
-        const body = String(sc.body?.statement ?? '').trim();
-        if (body) {
-          lines.push('```gherkin');
-          lines.push(body);
-          lines.push('```');
-          lines.push('');
+      }
+    }
+  };
+
+  for (const why of whyList) {
+    linkedImpact.add(why.external_id);
+    pushArtifact(why, '###', 'why');
+    const whyKids = why.id ? (byParent.get(String(why.id)) ?? []) : [];
+    const whoArts = whyKids.filter(c => c.kind === 'who');
+    // Same union as paintPlanFromTree: nested who→how→what + flat under WHY.
+    const howNested = whoArts.flatMap(w =>
+      (w.id ? (byParent.get(String(w.id)) ?? []) : []).filter(
+        c => c.kind === 'how'
+      )
+    );
+    const howFlat = whyKids.filter(c => c.kind === 'how');
+    const howArts = [
+      ...new Map(
+        [...howNested, ...howFlat].map(a => [a.id || a.external_id, a])
+      ).values(),
+    ];
+    const whatNested = howArts.flatMap(h =>
+      (h.id ? (byParent.get(String(h.id)) ?? []) : []).filter(
+        c => c.kind === 'what'
+      )
+    );
+    const whatFlat = whyKids.filter(c => c.kind === 'what');
+    const whatArts = [
+      ...new Map(
+        [...whatNested, ...whatFlat].map(a => [a.id || a.external_id, a])
+      ).values(),
+    ];
+
+    for (const who of whoArts) {
+      linkedImpact.add(who.external_id);
+      pushArtifact(who, '####', 'who');
+      const howUnderWho = who.id
+        ? (byParent.get(String(who.id)) ?? []).filter(c => c.kind === 'how')
+        : [];
+      for (const how of howUnderWho) {
+        linkedImpact.add(how.external_id);
+        pushArtifact(how, '#####', 'how');
+        const whatUnderHow = how.id
+          ? (byParent.get(String(how.id)) ?? []).filter(c => c.kind === 'what')
+          : [];
+        for (const what of whatUnderHow) {
+          linkedImpact.add(what.external_id);
+          pushArtifact(what, '######', 'what');
+          pushScenariosForWhat(what);
         }
       }
     }
+    for (const how of howFlat) {
+      linkedImpact.add(how.external_id);
+      pushArtifact(how, '#####', 'how');
+    }
+    for (const what of whatFlat) {
+      linkedImpact.add(what.external_id);
+      pushArtifact(what, '######', 'what');
+      pushScenariosForWhat(what);
+    }
+    // Nested how/what already linked above; keep howArts/whatArts for orphan scan.
+    for (const how of howArts) linkedImpact.add(how.external_id);
+    for (const what of whatArts) linkedImpact.add(what.external_id);
+  }
+
+  const orphanHow = artifacts.filter(
+    a => a.kind === 'how' && !linkedImpact.has(a.external_id)
+  );
+  const orphanWhat = artifacts.filter(
+    a => a.kind === 'what' && !linkedImpact.has(a.external_id)
+  );
+  const orphanWho = artifacts.filter(
+    a => a.kind === 'who' && !linkedImpact.has(a.external_id)
+  );
+  if (orphanWho.length || orphanHow.length || orphanWhat.length) {
+    lines.push('### SIN PADRE (revisar en Confirmar)');
+    lines.push('');
+    for (const who of orphanWho) pushArtifact(who, '####', 'who');
+    for (const how of orphanHow) pushArtifact(how, '#####', 'how');
+    for (const what of orphanWhat) pushArtifact(what, '######', 'what');
   }
 
   // Orphan scenarios (parent missing / not a what)
   const linked = new Set(
     [...scenByParent.values()].flat().map(s => s.external_id)
   );
+  for (const id of linkedImpact) linked.add(id);
   const orphanScens = scenarios.filter(s => !linked.has(s.external_id));
   if (orphanScens.length > 0) {
     lines.push('### SCENARIOS (sin WHAT padre)');
@@ -793,17 +1226,26 @@ export function treeImpactFingerprint(
   return `a=${actors.join('|')};r=${arts.join('|')}`;
 }
 
-export type AutoPaintDecision =
-  | { paint: true; reason: 'tree-ready' }
-  | {
-      paint: false;
-      reason: 'refuse-poc' | 'refuse-empty-id' | 'no-tree';
-    };
+export type AutoPaintDecision = {
+  paint: false;
+  reason: 'refuse-poc' | 'refuse-empty-id' | 'no-tree' | 'not-from-transcript';
+};
 
 /**
- * SG2-R6 adapter: decide whether FE should auto-paint Impact from tree.
- * Empty tree still paints (refresh clears orphan Impact shapes after retract).
+ * The registry is a previous client. The map comes from the transcript
+ * and from questions about what stayed unclear, so the panel does not paint it.
  */
+/**
+ * The page body must come from the uploaded document, after the graph extracts
+ * it. Opening the panel, Sincronizar and Pintar must not write the lab registry.
+ */
+export function shouldWriteFrameworkNote(
+  _trigger: 'auto' | 'sync' | 'pintar',
+  _documentCount: number
+): boolean {
+  return false;
+}
+
 export function shouldAutoPaint(
   engagementExtId: string | undefined | null,
   tree: RegistryTree | null | undefined
@@ -812,7 +1254,7 @@ export function shouldAutoPaint(
   if (!key) return { paint: false, reason: 'refuse-empty-id' };
   if (key === 'poc-s1') return { paint: false, reason: 'refuse-poc' };
   if (tree == null) return { paint: false, reason: 'no-tree' };
-  return { paint: true, reason: 'tree-ready' };
+  return { paint: false, reason: 'not-from-transcript' };
 }
 
 /** SG2 R2–R5 gate kinds (CONFIRM/RETRACT path). */
@@ -915,11 +1357,30 @@ export function uploadRejection(name: string, size: number): string | null {
     ? name.slice(name.lastIndexOf('.') + 1).toLowerCase()
     : '';
   if (!ALLOWED_EXTENSIONS.has(extension)) {
-    return 'Dify no acepta ese tipo. Sirve pdf, md, txt, docx y formatos de texto parecidos.';
+    return 'Ese tipo de archivo no sirve. Sirve pdf, md, txt, docx y formatos de texto parecidos.';
   }
   if (size <= 0) return 'El archivo está vacío.';
   if (size > MAX_FILE_BYTES) return 'Supera el tope de 15 MB.';
   return null;
+}
+
+/** One sentence under the file name. Never a Dify traceback. */
+export function documentErrorLabel(
+  raw: string | null | undefined
+): string | null {
+  if (raw == null || raw === '') return null;
+  if (
+    /31416|\/v1\/embeddings|text_embedding|InvokeServerUnavailable/i.test(raw)
+  ) {
+    return 'No se pudo indexar: el servicio de lectura no está disponible.';
+  }
+  if (/not completed/i.test(raw)) {
+    return 'Este archivo todavía se está procesando.';
+  }
+  if (/Traceback|HTTPConnectionPool/i.test(raw) || raw.length > 180) {
+    return 'No se pudo indexar este archivo.';
+  }
+  return raw;
 }
 
 export function statusLabel(status: string): string {
@@ -938,6 +1399,14 @@ export function statusLabel(status: string): string {
 /** True while Dify has not finished indexing (or failed). */
 export function isDocumentIndexing(status: string): boolean {
   return status !== 'completed' && status !== 'error';
+}
+
+/** Shown while a file is still being read. Sync stays disabled. */
+export function syncWaitLabel(documents: SourceDocument[]): string | null {
+  if (!documents.some(doc => isDocumentIndexing(doc.indexing_status))) {
+    return null;
+  }
+  return 'Leyendo el archivo. Sincronizar se habilita cuando diga Listo.';
 }
 
 export function indexingNotice(documents: SourceDocument[]): string | null {
@@ -974,6 +1443,64 @@ export function syncSummaryLabel(summary: {
     `Iguales ${summary.unchanged ?? 0} · Quitadas ${summary.removed ?? 0} · ` +
     `Listo ${summary.ready} · Indexando ${summary.indexing} · Error ${summary.error}.`
   );
+}
+
+export type IngestSyncOutcome = {
+  status?: string;
+  detail?: string;
+  n_parts?: number;
+  parts_ok?: number;
+  parts_failed?: number;
+  stale_tree?: boolean;
+};
+
+/** Human label after Sync → LangGraph multipart ingest settles. */
+export function ingestSyncBanner(
+  ingest: IngestSyncOutcome | null | undefined
+): {
+  tone: 'ok' | 'error' | 'info';
+  text: string;
+} | null {
+  if (!ingest?.status) return null;
+  const status = String(ingest.status);
+  const partsOk = ingest.parts_ok ?? 0;
+  const nParts = ingest.n_parts ?? 0;
+  if (status === 'ok' && !ingest.stale_tree) {
+    return {
+      tone: 'ok',
+      text:
+        nParts > 1
+          ? `El archivo se leyó (${partsOk}/${nParts} partes). El mapa sale de ese texto o de una pregunta sobre lo que quedó poco claro.`
+          : 'El archivo se leyó. El mapa sale de ese texto o de una pregunta sobre lo que quedó poco claro.',
+    };
+  }
+  if (
+    status === 'error' ||
+    ingest.stale_tree ||
+    (nParts > 0 && (ingest.parts_failed ?? 0) > 0)
+  ) {
+    const frac = nParts > 0 ? ` (${partsOk}/${nParts})` : '';
+    return {
+      tone: 'error',
+      text: `La sincronización falló${frac}. No se muestra un mapa.`,
+    };
+  }
+  if (status === 'queued' || status === 'accepted') {
+    return {
+      tone: 'info',
+      text: 'Ingest en cola / en curso. Esperá y luego Refrescar tree.',
+    };
+  }
+  if (status === 'skipped' && ingest.detail === 'no_ready_docs') {
+    return {
+      tone: 'error',
+      text: 'No hay archivos indexados. Sincronizar no procesó el documento.',
+    };
+  }
+  return {
+    tone: 'info',
+    text: `Ingest: ${status}${ingest.detail ? ` · ${ingest.detail}` : ''}`,
+  };
 }
 
 export function changeLabel(change: SourceDocument['change']): string {
@@ -1055,6 +1582,15 @@ export type PaintPlan = {
 
 export type RegistryTree = {
   actors?: Array<{
+    id?: string;
+    external_id: string;
+    kind: string;
+    name: string;
+    status?: string;
+    attrs?: Record<string, unknown>;
+  }>;
+  /** Full lab roster; Pintar shows separately from document-scoped `actors`. */
+  directory_actors?: Array<{
     id?: string;
     external_id: string;
     kind: string;
@@ -1794,16 +2330,28 @@ export function paintPlanFromTree(
             a.kind === 'who' &&
             a.external_id.includes(whyExt.replace('why-', ''))
         );
-    const howNested = whoArts.flatMap(
-      w => (w.id ? (byParent.get(String(w.id)) ?? []) : []).filter(c => c.kind === 'how')
+    const howNested = whoArts.flatMap(w =>
+      (w.id ? (byParent.get(String(w.id)) ?? []) : []).filter(
+        c => c.kind === 'how'
+      )
     );
     const howFlat = whyKids.filter(c => c.kind === 'how');
-    const howArts = [...new Map([...howNested, ...howFlat].map(a => [a.id || a.external_id, a])).values()];
-    const whatNested = howArts.flatMap(
-      h => (h.id ? (byParent.get(String(h.id)) ?? []) : []).filter(c => c.kind === 'what')
+    const howArts = [
+      ...new Map(
+        [...howNested, ...howFlat].map(a => [a.id || a.external_id, a])
+      ).values(),
+    ];
+    const whatNested = howArts.flatMap(h =>
+      (h.id ? (byParent.get(String(h.id)) ?? []) : []).filter(
+        c => c.kind === 'what'
+      )
     );
     const whatFlat = whyKids.filter(c => c.kind === 'what');
-    const whatArts = [...new Map([...whatNested, ...whatFlat].map(a => [a.id || a.external_id, a])).values()];
+    const whatArts = [
+      ...new Map(
+        [...whatNested, ...whatFlat].map(a => [a.id || a.external_id, a])
+      ).values(),
+    ];
     const packKids = (kids: typeof artifacts, kind: PaintRole): KidPack[] =>
       kids.map(c => {
         const label = c.body?.label || kind.toUpperCase();
@@ -2229,23 +2777,23 @@ export function humanBridgeError(code: string, detail?: string): string {
     bad_request:
       'Falta el dataset de esta página. Cerrá el panel y volvé a abrir /mlabs-framework.',
     bad_question: 'Escribí una pregunta antes de enviar.',
-    freellm_unconfigured: 'FreeLLMAPI no está configurado en el puente.',
+    freellm_unconfigured: 'El modelo no está configurado.',
     freellm_unavailable:
-      'FreeLLMAPI no respondió. Probá de nuevo en un momento.',
+      'El modelo no respondió. Probá de nuevo en un momento.',
     bad_json: 'La petición no es válida.',
     bad_name: 'El nombre no es válido (máx. 40 caracteres).',
     bad_description: 'La descripción es demasiado larga.',
-    bad_type: 'Dify no acepta ese tipo de archivo.',
+    bad_type: 'Ese tipo de archivo no sirve.',
     empty_file: 'El archivo está vacío.',
     too_large: 'El archivo supera 15 MB.',
-    dataset_missing: 'No encontramos ese dataset en Dify.',
+    dataset_missing: 'No encontramos el material de esta página.',
     document_missing: 'Ese archivo ya no está en el dataset.',
     page_file_protected:
       'Ese archivo es el vínculo de la página y no se puede tocar aquí.',
     name_taken: 'Ya hay otro dataset con ese nombre.',
-    dify_unconfigured: 'El puente a Dify no está configurado.',
-    dify_unavailable: 'Dify no respondió. Probá de nuevo en un momento.',
-    dify_rejected: 'Dify rechazó la operación.',
+    dify_unconfigured: 'La lectura no está configurada.',
+    dify_unavailable: 'La lectura no respondió. Probá de nuevo en un momento.',
+    dify_rejected: 'La operación fue rechazada.',
     method_not_allowed: 'Método no permitido.',
     not_found: 'Ruta no encontrada en el puente.',
   };

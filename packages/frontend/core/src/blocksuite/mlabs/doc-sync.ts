@@ -96,7 +96,8 @@ export function fillNoteFromMarkdown(
 export function syncFrameworkDocNote(
   store: DocSyncStore | undefined,
   tree: RegistryTree | null,
-  doc?: PageDoc
+  doc?: PageDoc,
+  markdown?: string
 ): { noteId: string; blocks: number } | null {
   if (!store?.addBlock || !store.deleteBlock || !store.getModelsByFlavour) {
     return null;
@@ -133,8 +134,8 @@ export function syncFrameworkDocNote(
     if (pageDoc) writeDocSyncNoteId(pageDoc, note.id);
   }
 
-  const markdown = frameworkMarkdownFromTree(tree);
-  const blocks = fillNoteFromMarkdown(store, note.id, markdown);
+  const markdownText = markdown ?? frameworkMarkdownFromTree(tree);
+  const blocks = fillNoteFromMarkdown(store, note.id, markdownText);
   return { noteId: note.id, blocks };
 }
 

@@ -3,18 +3,26 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import {
+  answerIngestMessage,
   buildGateMarkdown,
   canonicalPageUrl,
   cardHeightForText,
   cardWidthForText,
   changeLabel,
   CHAR_W,
+  clarificationsFromExcerpt,
+  coverImpactLanes,
+  documentErrorLabel,
   emptyWhy,
   engagementExternalId,
   FOREIGN_GAP,
   foreignMinX,
+  frameworkMarkdownFromTree,
   humanBridgeError,
+  impactQuestionLane,
+  impactQuestionSections,
   indexingNotice,
+  ingestSyncBanner,
   isDocumentIndexing,
   isGateKind,
   isPaintEngagementAllowed,
@@ -24,15 +32,20 @@ import {
   type PageDoc,
   paintPlan,
   paintPlanFromTree,
+  parseClarificationBlocks,
   personCardText,
   planBounds,
+  questionsForImpact,
   readDatasetId,
   readWhy,
   runOnStore,
   SHAPE_PAD,
   shouldAutoPaint,
+  shouldWriteFrameworkNote,
   statusLabel,
   syncSummaryLabel,
+  syncWaitLabel,
+  transcriptPageMarkdown,
   treeImpactFingerprint,
   uploadRejection,
   visualLen,
@@ -72,6 +85,57 @@ test('R0 engagement external_id is affine:workspace:page (not poc-s1)', () => {
   assert.equal(workspaceIdFromPageUrl(url), 'w');
   assert.equal(engagementExternalId('page-1', url), 'affine:w:page-1');
   assert.notEqual(engagementExternalId('page-1', url), 'poc-s1');
+});
+
+test('markdown Impact walks why→who→how→what (Confirm≈Paint)', () => {
+  const md = frameworkMarkdownFromTree({
+    actors: [],
+    edges: [],
+    artifacts: [
+      {
+        id: 'w1',
+        external_id: 'why-1',
+        kind: 'why',
+        verification: 'verified',
+        body: { label: 'Motivo', statement: 'Ver descuentos' },
+      },
+      {
+        id: 'o1',
+        external_id: 'who-1',
+        kind: 'who',
+        parent_id: 'w1',
+        verification: 'verified',
+        body: { label: 'Vicky', statement: 'Vicky' },
+      },
+      {
+        id: 'h1',
+        external_id: 'how-1',
+        kind: 'how',
+        parent_id: 'o1',
+        verification: 'unverified',
+        body: { label: 'Validar', statement: 'Validar Suiza' },
+      },
+      {
+        id: 't1',
+        external_id: 'what-1',
+        kind: 'what',
+        parent_id: 'h1',
+        verification: 'unverified',
+        body: { label: 'Pantalla', statement: 'Crear pantalla' },
+      },
+      {
+        id: 'h-orphan',
+        external_id: 'how-orphan',
+        kind: 'how',
+        verification: 'unverified',
+        body: { label: 'Huérfano', statement: 'Sin padre' },
+      },
+    ],
+  });
+  assert.match(md, /Validar Suiza/);
+  assert.match(md, /Crear pantalla/);
+  assert.match(md, /SIN PADRE/);
+  assert.match(md, /Sin padre/);
 });
 
 test('GAP-CONFIRM gate markdown matches confirm_parse contract', () => {
@@ -140,11 +204,32 @@ test('R6 refuse paint for poc-s1 and empty engagement', () => {
     paint: false,
     reason: 'no-tree',
   });
-  // Empty tree still paints (re-paint refresh after retract).
+  // The registry is a previous client. It is not painted.
   assert.deepEqual(shouldAutoPaint('affine:w:p', { artifacts: [] }), {
-    paint: true,
-    reason: 'tree-ready',
+    paint: false,
+    reason: 'not-from-transcript',
   });
+});
+
+test('la nota de página espera un archivo y Sincronizar', () => {
+  assert.equal(shouldWriteFrameworkNote('auto', 0), false);
+  assert.equal(shouldWriteFrameworkNote('auto', 2), false);
+  assert.equal(shouldWriteFrameworkNote('sync', 0), false);
+  assert.equal(shouldWriteFrameworkNote('sync', 1), false);
+  assert.equal(shouldWriteFrameworkNote('pintar', 0), false);
+});
+
+test('el directorio del laboratorio no se escribe en la página', () => {
+  const md = frameworkMarkdownFromTree({
+    actors: [],
+    directory_actors: [
+      { external_id: 'mlabs:ada', kind: 'person', name: 'Ada' },
+    ],
+    edges: [],
+    artifacts: [],
+  });
+  assert.equal(md.includes('Directorio lab'), false);
+  assert.equal(md.includes('Ada'), false);
 });
 
 test('R6 tree fingerprint changes on retract / new art (re-paint signal)', () => {
@@ -191,8 +276,18 @@ test('upload rejection covers empty, huge and zip files', () => {
     uploadRejection('a.pdf', 16 * 1024 * 1024),
     'Supera el tope de 15 MB.'
   );
-  assert.match(uploadRejection('a.zip', 10) ?? '', /Dify no acepta/);
+  assert.match(uploadRejection('a.zip', 10) ?? '', /no sirve/);
   assert.equal(uploadRejection('a.pdf', 10), null);
+});
+
+test('a document indexing failure stays one short sentence', () => {
+  const raw =
+    "HTTPConnectionPool(host='host.docker.internal', port=31416) Traceback (most recent call last):";
+  const text = documentErrorLabel(raw);
+  assert.match(text ?? '', /servicio de lectura/);
+  assert.equal((text ?? '').includes('Traceback'), false);
+  assert.ok((text ?? '').length < 120);
+  assert.equal(documentErrorLabel(null), null);
 });
 
 test('document status labels stay short', () => {
@@ -200,12 +295,23 @@ test('document status labels stay short', () => {
   assert.equal(statusLabel('indexing'), 'Indexando');
   assert.equal(statusLabel('error'), 'Error');
   assert.equal(isDocumentIndexing('indexing'), true);
+  assert.equal(isDocumentIndexing('splitting'), true);
   assert.equal(isDocumentIndexing('waiting'), true);
   assert.equal(isDocumentIndexing('completed'), false);
+  assert.equal(isDocumentIndexing('error'), false);
+  assert.match(
+    syncWaitLabel([{ id: '1', name: 'a.txt', indexing_status: 'splitting' }]) ??
+      '',
+    /Listo/
+  );
+  assert.equal(
+    syncWaitLabel([{ id: '1', name: 'a.txt', indexing_status: 'completed' }]),
+    null
+  );
 });
 
 test('bridge errors are shown in Spanish', () => {
-  assert.match(humanBridgeError('dify_unconfigured'), /Dify/);
+  assert.match(humanBridgeError('dify_unconfigured'), /no está configurada/);
   assert.match(humanBridgeError('bad_request', 'x'), /dataset/);
 });
 
@@ -224,6 +330,165 @@ test('indexing notice covers unfinished documents', () => {
     /Listo 1/
   );
   assert.equal(changeLabel('new'), 'Nueva');
+});
+
+test('ingestSyncBanner distinguishes failed Sync from fresh extract', () => {
+  const failed = ingestSyncBanner({
+    status: 'error',
+    stale_tree: true,
+    n_parts: 4,
+    parts_ok: 0,
+    parts_failed: 4,
+    detail: 'sync_multipart_error:0/4',
+  });
+  assert.equal(failed?.tone, 'error');
+  assert.match(failed?.text ?? '', /no se muestra/i);
+  assert.doesNotMatch(failed?.text ?? '', /mapa anterior|confirmar|pintar/i);
+  const ok = ingestSyncBanner({
+    status: 'ok',
+    stale_tree: false,
+    n_parts: 4,
+    parts_ok: 4,
+    parts_failed: 0,
+  });
+  assert.equal(ok?.tone, 'ok');
+  const skipped = ingestSyncBanner({
+    status: 'skipped',
+    detail: 'no_ready_docs',
+  });
+  assert.equal(skipped?.tone, 'error');
+  assert.match(skipped?.text ?? '', /indexad/i);
+});
+
+test('enviar otra vez el mismo texto no se cuenta como fallo', () => {
+  assert.match(answerIngestMessage('queued'), /enviadas/);
+  assert.match(answerIngestMessage('what_ready'), /enviadas/);
+  assert.match(answerIngestMessage('duplicate'), /ya tenía/);
+  assert.match(answerIngestMessage('error'), /no las tomó/);
+});
+
+test('una duda de la reunión nombra a la persona y trae una propuesta', () => {
+  const excerpt =
+    'Participan Ana de Bagó y Luis de Manticore. Dino revisa los avances.';
+  const items = clarificationsFromExcerpt(excerpt);
+  assert.deepEqual(
+    items.map(item => item.lane),
+    ['z1', 'why', 'who', 'how', 'what']
+  );
+  assert.match(items[0].question, /¿Dino pertenece a Bagó o a Manticore\?/);
+  assert.match(items[0].proposal, /Dino revisa los avances/);
+  assert.equal(
+    items.some(item => /Ana pertenece/.test(item.question)),
+    false
+  );
+  assert.equal(
+    items.find(item => item.lane === 'why')?.proposal,
+    'No queda dicho en la reunión.'
+  );
+  assert.match(items.find(item => item.lane === 'who')?.question ?? '', /Dino/);
+});
+
+test('una persona sin empresa se pregunta contra las empresas de la reunión', () => {
+  const excerpt = [
+    'ACTION/TODO: Validar archivos de GPF separando FIVEKA y SANA-SANA',
+    'SME/EXPERT: Supervisora asignada para validación en Loja',
+    'SME/EXPERT: Dianita fue asignada inicialmente para cargar la lista de precios',
+    'SME/EXPERT: Gabriela cargaba anteriormente la lista de precios',
+  ].join('\n');
+  const items = clarificationsFromExcerpt(excerpt);
+  assert.deepEqual(
+    items.map(item => item.lane),
+    ['z1', 'why', 'who', 'how', 'what']
+  );
+  assert.match(
+    items[0].question,
+    /Dianita y Gabriela pertenecen a FIVEKA o a SANA/
+  );
+  assert.match(items[0].proposal, /Dianita fue asignada/);
+  assert.match(
+    items.find(item => item.lane === 'what')?.question ?? '',
+    /Validar archivos/
+  );
+  assert.equal(
+    items.some(item => /¿Supervisora/.test(item.question)),
+    false
+  );
+});
+
+test('impact question sections label the meeting doubt and keep the proposal', () => {
+  const points = [{ kind: 'SME/EXPERT', text: 'Dino revisa avances actuales' }];
+  const questions = questionsForImpact(points);
+  const sections = impactQuestionSections(questions);
+  assert.deepEqual(
+    sections.map(section => section.label),
+    ['Z1', 'WHY', 'WHO', 'HOW', 'WHAT']
+  );
+  assert.match(sections[0].shortQuestion, /Dino/);
+  assert.match(sections[0].proposal, /Dino revisa avances actuales/);
+  assert.equal(impactQuestionLane(sections[0].shortQuestion), 'z1');
+  assert.match(
+    sections.find(section => section.label === 'WHAT')?.proposal ?? '',
+    /No queda dicho/
+  );
+});
+
+test('el modelo puede proponer la respuesta en bloques PREGUNTA PROPUESTA', () => {
+  const parsed = parseClarificationBlocks(
+    [
+      'PREGUNTA: ¿Dino pertenece a Bagó?',
+      'PROPUESTA: No queda dicho.',
+      'PREGUNTA: ¿Cuál es el objetivo?',
+      'PROPUESTA: Cobrar a tiempo.',
+    ].join('\n')
+  );
+  assert.equal(parsed[0].question, '¿Dino pertenece a Bagó?');
+  assert.equal(parsed[0].proposal, 'No queda dicho.');
+  assert.equal(parsed[0].lane, 'z1');
+  assert.equal(parsed[1].lane, 'why');
+  const covered = coverImpactLanes(parsed, clarificationsFromExcerpt(''));
+  assert.deepEqual(
+    covered.map(item => item.lane),
+    ['z1', 'why', 'who', 'how', 'what']
+  );
+  assert.equal(covered[1].proposal, 'Cobrar a tiempo.');
+  assert.equal(parseClarificationBlocks('NINGUNA').length, 0);
+});
+
+test('el transcript escribe puntos y las dudas de la reunión, no preguntas genéricas', () => {
+  const points = [
+    { kind: 'SME/EXPERT', text: 'Dino revisa avances actuales' },
+    { kind: 'ACTION/TODO', text: 'Validar descuentos de la lista de precios' },
+  ];
+  const questions = questionsForImpact(points);
+  assert.match(questions[0].question, /Dino/);
+  assert.equal(
+    questions.some(q => q.lane === 'why'),
+    true
+  );
+  assert.match(
+    questions.find(q => q.lane === 'what')?.question ?? '',
+    /Validar descuentos/
+  );
+  const md = transcriptPageMarkdown(
+    points,
+    questions.map(q => q.question)
+  );
+  assert.match(md, /Validar descuentos/);
+  assert.match(md, /Dino/);
+  assert.equal(md.includes('Directorio lab'), false);
+  assert.equal(md.includes('Affine'), false);
+  const withAnswer = transcriptPageMarkdown(
+    points,
+    questions.map(q => q.question),
+    [
+      {
+        question: questions[0].question,
+        answer: 'Dino pertenece a Bagó',
+      },
+    ]
+  );
+  assert.match(withAnswer, /## Respuestas/);
+  assert.match(withAnswer, /Dino pertenece a Bagó/);
 });
 
 test('the WHY contract is stored on the page document', () => {

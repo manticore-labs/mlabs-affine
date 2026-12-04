@@ -7,6 +7,8 @@ export const body = style({
   gap: 16,
   padding: '4px 2px 8px',
   color: cssVarV2('text/primary'),
+  // Keep inner content from forcing modal past viewport without scroll.
+  minHeight: 0,
 });
 
 export const lead = style({

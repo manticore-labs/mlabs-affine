@@ -1,5 +1,5 @@
 import { Button, Input, Loading, Modal, notify, Tabs } from '@affine/component';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import * as Y from 'yjs';
 
@@ -27,6 +27,7 @@ import {
   isDocumentIndexing,
   isOwnNode,
   isPaintEngagementAllowed,
+  listGateNodes,
   matchFeedbackExternalId,
   MAX_FEEDBACK_FILES,
   MEETING_CLARIFY_PROMPT,
@@ -38,11 +39,13 @@ import {
   readDatasetId,
   type RegistryTree,
   runOnStore,
+  shouldAutoPaint,
   type SourceDocument,
   statusLabel,
   syncSummaryLabel,
   syncWaitLabel,
   transcriptPageMarkdown,
+  treeImpactFingerprint,
   uploadRejection,
   writeDatasetId,
 } from './panel-model';
@@ -452,6 +455,9 @@ export function DifySourcesPanel({
   const [gateNote, setGateNote] = useState('');
   const [gateAction, setGateAction] = useState<GateAction>('confirm');
   const [gateConfirmRetract, setGateConfirmRetract] = useState(false);
+  /** SG2-R6: last auto-painted tree fingerprint (re-paint only on change). */
+  const lastPaintFpRef = useRef('');
+  const autoPaintInFlightRef = useRef(false);
   const [ingestBanner, setIngestBanner] =
     useState<ReturnType<typeof ingestSyncBanner>>(null);
 
@@ -504,6 +510,47 @@ export function DifySourcesPanel({
     // Open once when the panel mounts.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  /**
+   * SG2-R6: auto-paint Impact via the same path as the Pintar button.
+   * Fail-open: errors never break open/ingest; skip poc-s1; re-paint on fp change.
+   */
+  const tryAutoPaint = useCallback(async () => {
+    if (!store || busy || autoPaintInFlightRef.current) return;
+    if (!isPaintEngagementAllowed(engagementId)) return;
+    autoPaintInFlightRef.current = true;
+    try {
+      const tree = await fetchRegistryTree(fetchImpl, engagementId);
+      const decision = shouldAutoPaint(engagementId, tree);
+      if (!decision.paint) return;
+      const fp = treeImpactFingerprint(tree);
+      if (fp === lastPaintFpRef.current) return;
+      await paintPeople(store, fetchImpl, engagementId);
+      lastPaintFpRef.current = fp;
+    } catch (err) {
+      console.error('mlabs R6 auto-paint', err);
+    } finally {
+      autoPaintInFlightRef.current = false;
+    }
+  }, [busy, engagementId, fetchImpl, store]);
+
+  useEffect(() => {
+    if (busy) return;
+    tryAutoPaint().catch(() => {
+      /* fail-open already logged inside tryAutoPaint */
+    });
+  }, [busy, tryAutoPaint, documents]);
+
+  // Poll while panel is open so post-R1–R5 sync (ingest) refreshes shapes without click.
+  useEffect(() => {
+    if (busy) return;
+    const id = window.setInterval(() => {
+      tryAutoPaint().catch(() => {
+        /* fail-open */
+      });
+    }, 12_000);
+    return () => window.clearInterval(id);
+  }, [busy, tryAutoPaint]);
 
   useEffect(() => {
     if (!focusFeedback) return;
@@ -644,7 +691,10 @@ export function DifySourcesPanel({
       title="Mlabs Framework"
       description="Fuentes de esta página y preguntas sobre el material. Las claves no salen del servidor."
       width={560}
-      contentOptions={{ style: { paddingBottom: 20 } }}
+      contentOptions={{
+        // Modal sets maxHeight but no overflow — tall Fuentes/Preguntar clipped.
+        style: { paddingBottom: 20, overflowY: 'auto' },
+      }}
     >
       <div className={styles.body}>
         {busy ? (
@@ -680,9 +730,17 @@ export function DifySourcesPanel({
               });
             }
             if (next === 'confirmar') {
-              setGateNodes([]);
-              setGatePick('');
-              setGateConfirmRetract(false);
+              void run('No pude cargar el árbol Impact.', async () => {
+                const tree = await fetchRegistryTree(fetchImpl, engagementId);
+                const nodes = listGateNodes(tree);
+                setGateNodes(nodes);
+                if (gatePick && !nodes.some(n => n.externalId === gatePick)) {
+                  setGatePick('');
+                }
+                setGateConfirmRetract(false);
+              }).catch(() => {
+                /* run notifies */
+              });
             }
           }}
         >
@@ -997,158 +1055,164 @@ export function DifySourcesPanel({
                 <p className={styles.error}>{ingestBanner.text}</p>
               ) : null}
               <p className={styles.lead}>
-                {impactQuestions.length > 0
-                  ? 'Estas dudas sirven para armar el mapa.'
-                  : 'No hay puntos para aceptar. Sincronizar tiene que dejarlos primero.'}
+                Confirmá o retirá un nodo Impact (WHY→WHO→HOW→WHAT). Se escribe
+                la misma señal SoT que LangGraph ya entiende; el panel{' '}
+                <strong>no</strong> marca verified solo.
               </p>
-              {impactQuestions.length > 0 ? (
-                <ul>
-                  {impactQuestions.map(question => (
-                    <li key={question.question}>{question.question}</li>
+              <label className={styles.field}>
+                <span>Nodo</span>
+                <select
+                  className={styles.textarea}
+                  value={gatePick}
+                  disabled={actionBusy || gateNodes.length === 0}
+                  onChange={event => {
+                    setGatePick(event.target.value);
+                    setGateConfirmRetract(false);
+                  }}
+                >
+                  <option value="">
+                    {gateNodes.length === 0
+                      ? 'Sin nodos why/who/how/what en el tree'
+                      : '— elegí nodo —'}
+                  </option>
+                  {gateNodes.map(node => (
+                    <option key={node.externalId} value={node.externalId}>
+                      [{node.kind}/{node.verification}] {node.label}
+                    </option>
                   ))}
-                </ul>
+                </select>
+              </label>
+              <label className={styles.field}>
+                <span>Acción</span>
+                <select
+                  className={styles.textarea}
+                  value={gateAction}
+                  disabled={actionBusy}
+                  onChange={event => {
+                    setGateAction(event.target.value as GateAction);
+                    setGateConfirmRetract(false);
+                  }}
+                >
+                  <option value="confirm">Confirmar</option>
+                  <option value="retract">Retirar</option>
+                </select>
+              </label>
+              <label className={styles.field}>
+                <span>Nota (opcional)</span>
+                <textarea
+                  className={styles.textarea}
+                  value={gateNote}
+                  onChange={event => setGateNote(event.target.value)}
+                  disabled={actionBusy}
+                  rows={3}
+                  placeholder="Contexto para auditoría / RAG…"
+                />
+              </label>
+              {gateAction === 'retract' && !gateConfirmRetract ? (
+                <p className={styles.lead}>
+                  Retirar puede soft-delete hipótesis hijas. Confirmá el segundo
+                  paso.
+                </p>
               ) : null}
-              {gateNodes.length > 0 ? (
-                <>
-                  <label className={styles.field}>
-                    <span>Nodo</span>
-                    <select
-                      className={styles.textarea}
-                      value={gatePick}
-                      disabled={actionBusy || gateNodes.length === 0}
-                      onChange={event => {
-                        setGatePick(event.target.value);
-                        setGateConfirmRetract(false);
-                      }}
-                    >
-                      <option value="">
-                        {gateNodes.length === 0
-                          ? 'Sin nodos why/who/how/what en el tree'
-                          : '— elegí nodo —'}
-                      </option>
-                      {gateNodes.map(node => (
-                        <option key={node.externalId} value={node.externalId}>
-                          [{node.kind}/{node.verification}] {node.label}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label className={styles.field}>
-                    <span>Acción</span>
-                    <select
-                      className={styles.textarea}
-                      value={gateAction}
-                      disabled={actionBusy}
-                      onChange={event => {
-                        setGateAction(event.target.value as GateAction);
-                        setGateConfirmRetract(false);
-                      }}
-                    >
-                      <option value="confirm">Confirmar</option>
-                      <option value="retract">Retirar</option>
-                    </select>
-                  </label>
-                  <label className={styles.field}>
-                    <span>Nota (opcional)</span>
-                    <textarea
-                      className={styles.textarea}
-                      value={gateNote}
-                      onChange={event => setGateNote(event.target.value)}
-                      disabled={actionBusy}
-                      rows={3}
-                      placeholder="Contexto para auditoría / RAG…"
-                    />
-                  </label>
-                  {gateAction === 'retract' && !gateConfirmRetract ? (
-                    <p className={styles.lead}>
-                      Retirar puede soft-delete hipótesis hijas. Confirmá el
-                      segundo paso.
-                    </p>
-                  ) : null}
-                  <div className={styles.actions}>
-                    {gateAction === 'retract' && !gateConfirmRetract ? (
-                      <Button
-                        variant="primary"
-                        disabled={!ready || actionBusy || !gatePick}
-                        onClick={() => setGateConfirmRetract(true)}
-                      >
-                        Entiendo — continuar retract
-                      </Button>
-                    ) : (
-                      <Button
-                        variant="primary"
-                        disabled={
-                          !ready ||
-                          actionBusy ||
-                          !gatePick ||
-                          !datasetId ||
-                          gateNodes.length === 0
-                        }
-                        loading={actionBusy}
-                        onClick={() =>
-                          void run(
-                            'No pude enviar el gate CONFIRM/RETRACT.',
-                            async () => {
-                              if (!datasetId) return;
-                              const node = gateNodes.find(
-                                n => n.externalId === gatePick
-                              );
-                              if (!node)
-                                throw new Error('Elegí un nodo Impact.');
-                              const note = buildGateMarkdown({
-                                action: gateAction,
+              <div className={styles.actions}>
+                {gateAction === 'retract' && !gateConfirmRetract ? (
+                  <Button
+                    variant="primary"
+                    disabled={!ready || actionBusy || !gatePick}
+                    onClick={() => setGateConfirmRetract(true)}
+                  >
+                    Entiendo — continuar retract
+                  </Button>
+                ) : (
+                  <Button
+                    variant="primary"
+                    disabled={
+                      !ready ||
+                      actionBusy ||
+                      !gatePick ||
+                      !datasetId ||
+                      gateNodes.length === 0
+                    }
+                    loading={actionBusy}
+                    onClick={() =>
+                      void run(
+                        'No pude enviar el gate CONFIRM/RETRACT.',
+                        async () => {
+                          if (!datasetId) return;
+                          const node = gateNodes.find(
+                            n => n.externalId === gatePick
+                          );
+                          if (!node) throw new Error('Elegí un nodo Impact.');
+                          const note = buildGateMarkdown({
+                            action: gateAction,
+                            kind: node.kind,
+                            externalId: node.externalId,
+                            humanNote: gateNote,
+                          });
+                          const response = await fetchImpl(
+                            `${FRAMEWORK}/feedback`,
+                            {
+                              method: 'POST',
+                              headers: {
+                                'content-type': 'application/json',
+                              },
+                              body: JSON.stringify({
+                                dataset_id: datasetId,
+                                page_id: pageId,
+                                page_url: pageUrl,
+                                external_id: node.externalId,
                                 kind: node.kind,
-                                externalId: node.externalId,
-                                humanNote: gateNote,
-                              });
-                              const response = await fetchImpl(
-                                `${FRAMEWORK}/feedback`,
-                                {
-                                  method: 'POST',
-                                  headers: {
-                                    'content-type': 'application/json',
-                                  },
-                                  body: JSON.stringify({
-                                    dataset_id: datasetId,
-                                    page_id: pageId,
-                                    page_url: pageUrl,
-                                    external_id: node.externalId,
-                                    kind: node.kind,
-                                    label: node.label,
-                                    statement: node.statement,
-                                    note,
-                                    engagement_id: engagementId,
-                                    request_id: crypto.randomUUID(),
-                                  }),
-                                }
-                              );
-                              if (!response.ok) {
-                                throw new Error(
-                                  await readBridgeError(response)
-                                );
-                              }
-                              const body = (await response.json()) as {
-                                document?: { name?: string };
-                                ingest?: { status?: string };
-                              };
-                              notify.success({
-                                title: 'Mlabs Framework',
-                                message: `${gateAction === 'confirm' ? 'CONFIRM' : 'RETRACT'} enviado: ${body.document?.name ?? node.externalId}${body.ingest?.status ? ` · ingest ${body.ingest.status}` : ''}`,
-                              });
-                              setGateNote('');
-                              setGateConfirmRetract(false);
-                              setGateNodes([]);
-                              await refresh(datasetId);
+                                label: node.label,
+                                statement: node.statement,
+                                note,
+                                engagement_id: engagementId,
+                                request_id: crypto.randomUUID(),
+                              }),
                             }
-                          )
+                          );
+                          if (!response.ok) {
+                            throw new Error(await readBridgeError(response));
+                          }
+                          const body = (await response.json()) as {
+                            document?: { name?: string };
+                            ingest?: { status?: string };
+                          };
+                          notify.success({
+                            title: 'Mlabs Framework',
+                            message: `${gateAction === 'confirm' ? 'CONFIRM' : 'RETRACT'} enviado: ${body.document?.name ?? node.externalId}${body.ingest?.status ? ` · ingest ${body.ingest.status}` : ''}`,
+                          });
+                          setGateNote('');
+                          setGateConfirmRetract(false);
+                          const tree = await fetchRegistryTree(
+                            fetchImpl,
+                            engagementId
+                          );
+                          setGateNodes(listGateNodes(tree));
+                          await refresh(datasetId);
                         }
-                      >
-                        Aceptar
-                      </Button>
-                    )}
-                  </div>
-                </>
-              ) : null}
+                      )
+                    }
+                  >
+                    Aceptar
+                  </Button>
+                )}
+                <Button
+                  variant="secondary"
+                  disabled={actionBusy}
+                  onClick={() =>
+                    void run('No pude refrescar el árbol.', async () => {
+                      const tree = await fetchRegistryTree(
+                        fetchImpl,
+                        engagementId
+                      );
+                      setGateNodes(listGateNodes(tree));
+                      setGateConfirmRetract(false);
+                    })
+                  }
+                >
+                  Refrescar tree
+                </Button>
+              </div>
             </section>
           </Tabs.Content>
 
@@ -1367,16 +1431,134 @@ export function DifySourcesPanel({
                   </div>
                 </>
               ) : (
-                <MapPaintBanner
-                  mapId={engagementId}
-                  client={createBridgeMapPaintClient(FRAMEWORK, 'bridge-token', fetchImpl)}
-                />
+                <>
+                  <MapPaintBanner
+                    mapId={engagementId}
+                    client={createBridgeMapPaintClient(
+                      FRAMEWORK,
+                      'bridge-token',
+                      fetchImpl
+                    )}
+                  />
+                  <p className={styles.lead}>
+                    Pintar dibuja EQUIPOS / WHY / WHO / HOW / WHAT desde el
+                    árbol de esta página.
+                  </p>
+                  <div className={styles.actions}>
+                    <Button
+                      variant="primary"
+                      disabled={actionBusy || !store}
+                      loading={actionBusy}
+                      onClick={() =>
+                        void run('No pude pintar el lienzo.', async () => {
+                          const count = await paintPeople(
+                            store,
+                            fetchImpl,
+                            engagementId
+                          );
+                          const tree = await fetchRegistryTree(
+                            fetchImpl,
+                            engagementId
+                          );
+                          lastPaintFpRef.current =
+                            treeImpactFingerprint(tree);
+                          notify.success({
+                            title: 'Mlabs Framework',
+                            message: `Pintados ${count} nodos + nota documento sincronizada.`,
+                          });
+                        })
+                      }
+                    >
+                      Pintar lienzo
+                    </Button>
+                  </div>
+                </>
               )}
             </section>
           </Tabs.Content>
 
           <Tabs.Content value="preguntar">
             <section className={styles.section}>
+              <h3 className={styles.sectionTitle}>Consultar el archivo</h3>
+              <p className={styles.lead}>
+                Pregunta libre sobre el material indexado. La respuesta usa
+                fragmentos del dataset en el servidor.
+              </p>
+              {askIndexingHint ? (
+                <p className={styles.notice}>{askIndexingHint}</p>
+              ) : null}
+              <label className={styles.field}>
+                <span>Pregunta</span>
+                <textarea
+                  className={styles.textarea}
+                  value={question}
+                  onChange={event => setQuestion(event.target.value)}
+                  disabled={!ready || actionBusy}
+                  rows={4}
+                  placeholder="¿Qué dice el material sobre…?"
+                />
+              </label>
+              <div className={styles.actions}>
+                <Button
+                  variant="primary"
+                  disabled={
+                    !ready || actionBusy || question.trim().length === 0
+                  }
+                  loading={actionBusy}
+                  onClick={() =>
+                    void run('No pude obtener la respuesta.', async () => {
+                      if (!datasetId) return;
+                      const response = await fetchImpl(`${FRAMEWORK}/ask`, {
+                        method: 'POST',
+                        headers: { 'content-type': 'application/json' },
+                        body: JSON.stringify({
+                          dataset_id: datasetId,
+                          question: question.trim(),
+                        }),
+                      });
+                      if (!response.ok) {
+                        throw new Error(await readBridgeError(response));
+                      }
+                      const body = (await response.json()) as {
+                        answer: string;
+                        sources: AskSource[];
+                      };
+                      setAnswer(body.answer);
+                      setAskSources(body.sources ?? []);
+                    })
+                  }
+                >
+                  Enviar
+                </Button>
+              </div>
+              {answer ? (
+                <div className={styles.answerBox}>
+                  <h3 className={styles.sectionTitle}>Respuesta</h3>
+                  <p className={styles.answerText}>{answer}</p>
+                  {askSources.length > 0 ? (
+                    <>
+                      <h3 className={styles.sectionTitle}>Fragmentos usados</h3>
+                      <ul className={styles.list}>
+                        {askSources.map((source, index) => (
+                          <li
+                            key={`${source.document_name}-${index}`}
+                            className={styles.item}
+                          >
+                            <div className={styles.itemMeta}>
+                              <span className={styles.itemName}>
+                                {source.document_name}
+                              </span>
+                              <span className={styles.itemStatus}>
+                                {source.content_preview}
+                              </span>
+                            </div>
+                          </li>
+                        ))}
+                      </ul>
+                    </>
+                  ) : null}
+                </div>
+              ) : null}
               <h3 className={styles.sectionTitle}>Aclarar el mapa</h3>
               {impactSections.length === 0 ? (
                 <p className={styles.lead}>
@@ -1570,87 +1752,7 @@ export function DifySourcesPanel({
                   </div>
                 </>
               )}
-              <h3 className={styles.sectionTitle}>Consultar el archivo</h3>
-              <p className={styles.lead}>
-                Pregunta libre sobre el material indexado. La respuesta usa
-                fragmentos del dataset en el servidor.
-              </p>
-              {askIndexingHint ? (
-                <p className={styles.notice}>{askIndexingHint}</p>
-              ) : null}
-              <label className={styles.field}>
-                <span>Pregunta</span>
-                <textarea
-                  className={styles.textarea}
-                  value={question}
-                  onChange={event => setQuestion(event.target.value)}
-                  disabled={!ready || actionBusy}
-                  rows={4}
-                  placeholder="¿Qué dice el material sobre…?"
-                />
-              </label>
-              <div className={styles.actions}>
-                <Button
-                  variant="primary"
-                  disabled={
-                    !ready || actionBusy || question.trim().length === 0
-                  }
-                  loading={actionBusy}
-                  onClick={() =>
-                    void run('No pude obtener la respuesta.', async () => {
-                      if (!datasetId) return;
-                      const response = await fetchImpl(`${FRAMEWORK}/ask`, {
-                        method: 'POST',
-                        headers: { 'content-type': 'application/json' },
-                        body: JSON.stringify({
-                          dataset_id: datasetId,
-                          question: question.trim(),
-                        }),
-                      });
-                      if (!response.ok) {
-                        throw new Error(await readBridgeError(response));
-                      }
-                      const body = (await response.json()) as {
-                        answer: string;
-                        sources: AskSource[];
-                      };
-                      setAnswer(body.answer);
-                      setAskSources(body.sources ?? []);
-                    })
-                  }
-                >
-                  Enviar
-                </Button>
-              </div>
-              {answer ? (
-                <div className={styles.answerBox}>
-                  <h3 className={styles.sectionTitle}>Respuesta</h3>
-                  <p className={styles.answerText}>{answer}</p>
-                  {askSources.length > 0 ? (
-                    <>
-                      <h3 className={styles.sectionTitle}>Fragmentos usados</h3>
-                      <ul className={styles.list}>
-                        {askSources.map((source, index) => (
-                          <li
-                            key={`${source.document_name}-${index}`}
-                            className={styles.item}
-                          >
-                            <div className={styles.itemMeta}>
-                              <span className={styles.itemName}>
-                                {source.document_name}
-                              </span>
-                              <span className={styles.itemStatus}>
-                                {source.content_preview}
-                              </span>
-                            </div>
-                          </li>
-                        ))}
-                      </ul>
-                    </>
-                  ) : null}
-                </div>
-              ) : null}
-            </section>
+                          </section>
           </Tabs.Content>
         </Tabs.Root>
 

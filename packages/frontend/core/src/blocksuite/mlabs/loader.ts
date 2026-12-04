@@ -13,7 +13,13 @@ const FRAMEWORK_ENDPOINT = '/mlabs/framework';
 const builtins: MlabsCommandSpec[] = [
   {
     name: 'mlabs-framework',
-    description: 'Fuentes y preguntas sobre el dataset de esta página',
+    description: 'Fuentes, Pintar y preguntas sobre el dataset de esta página',
+    endpoint: FRAMEWORK_ENDPOINT,
+    showInSlashMenu: true,
+  },
+  {
+    name: '💬 Comentario Mlabs',
+    description: 'Enviar un comentario de un nodo del árbol',
     endpoint: FRAMEWORK_ENDPOINT,
     showInSlashMenu: true,
   },

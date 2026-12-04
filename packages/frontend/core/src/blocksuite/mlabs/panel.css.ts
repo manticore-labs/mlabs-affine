@@ -1,5 +1,5 @@
 import { cssVarV2 } from '@toeverything/theme/v2';
-import { style } from '@vanilla-extract/css';
+import { keyframes, style } from '@vanilla-extract/css';
 
 export const body = style({
   display: 'flex',
@@ -7,6 +7,8 @@ export const body = style({
   gap: 16,
   padding: '4px 2px 8px',
   color: cssVarV2('text/primary'),
+  // Keep inner content from forcing modal past viewport without scroll.
+  minHeight: 0,
 });
 
 export const lead = style({
@@ -89,6 +91,8 @@ export const item = style({
   padding: '10px 12px',
   borderRadius: 10,
   background: cssVarV2('layer/background/secondary'),
+  minWidth: 0,
+  maxWidth: '100%',
 });
 
 export const itemMeta = style({
@@ -96,6 +100,7 @@ export const itemMeta = style({
   flexDirection: 'column',
   gap: 2,
   minWidth: 0,
+  flex: 1,
 });
 
 export const itemName = style({
@@ -106,9 +111,29 @@ export const itemName = style({
   whiteSpace: 'nowrap',
 });
 
+const spin = keyframes({
+  to: { transform: 'rotate(360deg)' },
+});
+
+export const statusSpinner = style({
+  width: 12,
+  height: 12,
+  flexShrink: 0,
+  borderRadius: '50%',
+  border: '2px solid currentColor',
+  borderRightColor: 'transparent',
+  animation: `${spin} 0.8s linear infinite`,
+});
+
 export const itemStatus = style({
+  display: 'flex',
+  alignItems: 'center',
+  flexWrap: 'wrap',
+  gap: 6,
   fontSize: 12,
   color: cssVarV2('text/secondary'),
+  whiteSpace: 'normal',
+  overflowWrap: 'anywhere',
 });
 
 export const itemActions = style({

@@ -14,11 +14,13 @@ import {
   type CanvasNode,
   changeLabel,
   coverImpactLanes,
+  DOC_SYNC_TITLE,
   documentErrorLabel,
   engagementExternalId,
   foreignMinX,
   type GateAction,
   type GateNode,
+  gateNodesFromPoints,
   humanBridgeError,
   type ImpactClarification,
   impactQuestionSections,
@@ -37,6 +39,7 @@ import {
   parseClarificationBlocks,
   questionsForImpact,
   readDatasetId,
+  registryHasTeam,
   type RegistryTree,
   runOnStore,
   shouldAutoPaint,
@@ -45,7 +48,10 @@ import {
   syncSummaryLabel,
   syncWaitLabel,
   transcriptPageMarkdown,
+  type TranscriptPoint,
   treeImpactFingerprint,
+  treeWithFilePoints,
+  treeWithNamedTeam,
   uploadRejection,
   writeDatasetId,
 } from './panel-model';
@@ -245,7 +251,11 @@ export async function paintPeople(
   store: PaintStore | undefined,
   fetchImpl: FetchLike = globalThis.fetch.bind(globalThis),
   engagementExtId?: string,
-  options?: { writeNote?: boolean }
+  options?: {
+    writeNote?: boolean;
+    points?: TranscriptPoint[];
+    teamName?: string;
+  }
 ): Promise<number> {
   if (!isPaintEngagementAllowed(engagementExtId)) {
     throw new Error('Engagement no permitido para pintar (poc-s1 / vacío).');
@@ -295,7 +305,11 @@ export async function paintPeople(
     if (isOwnNode(node) || node.role === 'connector') return;
     pushForeignXywh(element.get?.('xywh'));
   });
-  const tree = await fetchRegistryTree(fetchImpl, engagementExtId);
+  const fetched = await fetchRegistryTree(fetchImpl, engagementExtId);
+  const tree = treeWithNamedTeam(
+    treeWithFilePoints(fetched, options?.points ?? []),
+    options?.teamName ?? ''
+  );
   const { shapes, connectors } = paintPlanFromTree(
     tree,
     foreignMinX(foreignXywhs)
@@ -371,7 +385,7 @@ export async function paintPeople(
     }
   }
 
-  // Page note is the visible body. Auto-paint must not write it; sync and Pintar opt in.
+  // Page note is the file body. Pintar passes writeNote: false so it stays.
   if (options?.writeNote !== false) {
     try {
       syncFrameworkDocNote(store, tree, pageDoc);
@@ -381,6 +395,47 @@ export async function paintPeople(
   }
 
   return shapes.length;
+}
+
+function pointsOnPage(
+  store: { getModelsByFlavour?: (flavour: string) => unknown[] } | undefined,
+  statePoints: TranscriptPoint[]
+): TranscriptPoint[] {
+  if (statePoints.length > 0) return statePoints;
+  const notes = (store?.getModelsByFlavour?.('affine:note') ?? []) as Array<{
+    children?: Array<{
+      flavour?: string;
+      props?: { type?: string; text?: { toString(): string } };
+    }>;
+  }>;
+  for (const note of notes) {
+    const kids = note.children ?? [];
+    const title = kids[0]?.props?.text?.toString?.() ?? '';
+    if (title !== DOC_SYNC_TITLE) continue;
+    const points: TranscriptPoint[] = [];
+    let inFile = false;
+    for (const block of kids) {
+      const text = block.props?.text?.toString?.() ?? '';
+      if (block.props?.type === 'h2' && text === 'Del transcript') {
+        inFile = true;
+        continue;
+      }
+      if (inFile && String(block.props?.type || '').startsWith('h')) break;
+      if (!inFile || block.flavour !== 'affine:list') continue;
+      const match = /^\*\*(.+?)\*\*\s+(.+)$/.exec(text);
+      if (match) points.push({ kind: match[1], text: match[2].trim() });
+    }
+    return points;
+  }
+  return [];
+}
+
+function confirmNodes(
+  tree: RegistryTree | null,
+  points: TranscriptPoint[]
+): GateNode[] {
+  const fromTree = listGateNodes(tree);
+  return fromTree.length > 0 ? fromTree : gateNodesFromPoints(points);
 }
 
 export function DifySourcesPanel({
@@ -443,6 +498,8 @@ export function DifySourcesPanel({
   const [impactPoints, setImpactPoints] = useState<
     Array<{ kind: string; text: string }>
   >([]);
+  const [teamName, setTeamName] = useState('');
+  const [teamMissing, setTeamMissing] = useState(false);
   const [impactSectionPick, setImpactSectionPick] = useState('');
   const [impactAnswerTyping, setImpactAnswerTyping] = useState('');
   const [impactAnswersSaved, setImpactAnswersSaved] = useState<
@@ -729,10 +786,18 @@ export function DifySourcesPanel({
                 /* keep last known list if refresh fails */
               });
             }
+            if (next === 'pintar') {
+              void fetchRegistryTree(fetchImpl, engagementId)
+                .then(tree => setTeamMissing(!registryHasTeam(tree)))
+                .catch(() => setTeamMissing(true));
+            }
             if (next === 'confirmar') {
               void run('No pude cargar el árbol Impact.', async () => {
                 const tree = await fetchRegistryTree(fetchImpl, engagementId);
-                const nodes = listGateNodes(tree);
+                const nodes = confirmNodes(
+                  tree,
+                  pointsOnPage(store, impactPoints)
+                );
                 setGateNodes(nodes);
                 if (gatePick && !nodes.some(n => n.externalId === gatePick)) {
                   setGatePick('');
@@ -1187,7 +1252,12 @@ export function DifySourcesPanel({
                             fetchImpl,
                             engagementId
                           );
-                          setGateNodes(listGateNodes(tree));
+                          setGateNodes(
+                            confirmNodes(
+                              tree,
+                              pointsOnPage(store, impactPoints)
+                            )
+                          );
                           await refresh(datasetId);
                         }
                       )
@@ -1441,9 +1511,28 @@ export function DifySourcesPanel({
                     )}
                   />
                   <p className={styles.lead}>
-                    Pintar dibuja EQUIPOS / WHY / WHO / HOW / WHAT desde el
-                    árbol de esta página.
+                    Pintar dibuja WHY / WHO / HOW / WHAT desde el archivo de
+                    esta página.
                   </p>
+                  {teamMissing ? (
+                    <>
+                      <p className={styles.notice}>
+                        Este archivo no trae un equipo. Escribí el nombre para
+                        dibujarlo. Si lo dejás vacío, EQUIPOS queda sin
+                        tarjetas.
+                      </p>
+                      <label className={styles.field}>
+                        <span>Equipo</span>
+                        <Input
+                          value={teamName}
+                          onChange={setTeamName}
+                          disabled={actionBusy}
+                          placeholder="Nombre del equipo"
+                          maxLength={80}
+                        />
+                      </label>
+                    </>
+                  ) : null}
                   <div className={styles.actions}>
                     <Button
                       variant="primary"
@@ -1451,20 +1540,29 @@ export function DifySourcesPanel({
                       loading={actionBusy}
                       onClick={() =>
                         void run('No pude pintar el lienzo.', async () => {
+                          const points = pointsOnPage(store, impactPoints);
+                          const name = teamName.trim();
                           const count = await paintPeople(
                             store,
                             fetchImpl,
-                            engagementId
+                            engagementId,
+                            { writeNote: false, points, teamName: name }
                           );
-                          const tree = await fetchRegistryTree(
-                            fetchImpl,
-                            engagementId
+                          const tree = treeWithNamedTeam(
+                            treeWithFilePoints(
+                              await fetchRegistryTree(fetchImpl, engagementId),
+                              points
+                            ),
+                            name
                           );
-                          lastPaintFpRef.current =
-                            treeImpactFingerprint(tree);
+                          lastPaintFpRef.current = treeImpactFingerprint(tree);
+                          const missing = !registryHasTeam(tree);
+                          setTeamMissing(missing);
                           notify.success({
                             title: 'Mlabs Framework',
-                            message: `Pintados ${count} nodos + nota documento sincronizada.`,
+                            message: missing
+                              ? `Pintados ${count} nodos. Falta el equipo: escribí el nombre y volvé a pintar.`
+                              : `Pintados ${count} nodos desde el archivo.`,
                           });
                         })
                       }
@@ -1752,7 +1850,7 @@ export function DifySourcesPanel({
                   </div>
                 </>
               )}
-                          </section>
+            </section>
           </Tabs.Content>
         </Tabs.Root>
 

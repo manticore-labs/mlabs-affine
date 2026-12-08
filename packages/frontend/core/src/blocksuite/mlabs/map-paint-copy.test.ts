@@ -1,3 +1,4 @@
+/* oxlint-disable typescript/no-floating-promises -- node:test callbacks are sync */
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 

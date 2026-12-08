@@ -18,6 +18,7 @@ import {
   FOREIGN_GAP,
   foreignMinX,
   frameworkMarkdownFromTree,
+  gateNodesFromPoints,
   humanBridgeError,
   impactQuestionLane,
   impactQuestionSections,
@@ -38,6 +39,7 @@ import {
   questionsForImpact,
   readDatasetId,
   readWhy,
+  registryHasTeam,
   runOnStore,
   SHAPE_PAD,
   shouldAutoPaint,
@@ -47,6 +49,8 @@ import {
   syncWaitLabel,
   transcriptPageMarkdown,
   treeImpactFingerprint,
+  treeWithFilePoints,
+  treeWithNamedTeam,
   uploadRejection,
   visualLen,
   whyRejection,
@@ -804,6 +808,50 @@ test('store.transact keeps its this when painting', () => {
     ran = true;
   });
   assert.equal(ran, true);
+});
+
+test('file points fill confirm and paint, empty registry does not invent Adrian', () => {
+  const points = [
+    { kind: 'SME/EXPERT', text: 'Dianita carga la lista de precios' },
+    { kind: 'ACTION/TODO', text: 'Validar archivos de GPF' },
+  ];
+  const nodes = gateNodesFromPoints(points);
+  assert.equal(
+    nodes.some(n => n.kind === 'who' && n.statement.includes('Dianita')),
+    true
+  );
+  assert.equal(
+    nodes.some(n => n.kind === 'what' && n.statement.includes('GPF')),
+    true
+  );
+  const empty = paintPlanFromTree(
+    { actors: [], edges: [], artifacts: [] },
+    null
+  );
+  assert.equal(
+    empty.shapes.some(s => (s.name || '').includes('Adrian')),
+    false
+  );
+  const plan = paintPlanFromTree(
+    treeWithFilePoints({ actors: [], edges: [], artifacts: [] }, points),
+    null
+  );
+  const blob = plan.shapes.map(s => `${s.role} ${s.text || ''}`).join('\n');
+  assert.equal(blob.includes('Adrian'), false);
+  assert.match(blob, /Dianita/);
+  assert.match(blob, /GPF/);
+});
+
+test('a typed team name paints EQUIPOS and does not invent people', () => {
+  const empty = { actors: [], edges: [], artifacts: [] };
+  assert.equal(registryHasTeam(empty), false);
+  assert.equal(registryHasTeam(treeWithNamedTeam(empty, '   ')), false);
+  const named = treeWithNamedTeam(empty, 'Liquidaciones');
+  assert.equal(registryHasTeam(named), true);
+  const plan = paintPlanFromTree(named, null);
+  const names = plan.shapes.map(shape => shape.name || '').join('\n');
+  assert.match(names, /Liquidaciones/);
+  assert.equal(names.includes('Adrian'), false);
 });
 
 function memoryDoc(): PageDoc {

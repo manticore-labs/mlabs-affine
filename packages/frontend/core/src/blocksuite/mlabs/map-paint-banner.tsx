@@ -10,7 +10,11 @@ export type MapPaintBannerProps = {
   initial?: MapPaintState;
 };
 
-export function MapPaintBanner({ mapId, client, initial }: MapPaintBannerProps) {
+export function MapPaintBanner({
+  mapId,
+  client,
+  initial,
+}: MapPaintBannerProps) {
   const [state, setState] = useState<MapPaintState | null>(initial ?? null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -28,7 +32,9 @@ export function MapPaintBanner({ mapId, client, initial }: MapPaintBannerProps) 
   }, [client, mapId]);
 
   useEffect(() => {
-    void refresh();
+    void refresh().catch(() => {
+      /* refresh already sets error */
+    });
   }, [refresh]);
 
   const onPaint = useCallback(async () => {
@@ -77,7 +83,12 @@ export function MapPaintBanner({ mapId, client, initial }: MapPaintBannerProps) 
     <div data-testid="map-paint-banner" role="status">
       <p>{copy.lead}</p>
       <p data-testid="map-paint-compare">{copy.compare}</p>
-      <button type="button" data-testid="map-paint-button" disabled={loading} onClick={() => void onPaint()}>
+      <button
+        type="button"
+        data-testid="map-paint-button"
+        disabled={loading}
+        onClick={() => void onPaint()}
+      >
         {copy.action}
       </button>
       {error ? <p data-testid="map-paint-error">{error}</p> : null}

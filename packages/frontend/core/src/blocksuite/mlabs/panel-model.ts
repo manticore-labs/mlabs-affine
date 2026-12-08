@@ -1327,6 +1327,135 @@ export function listGateNodes(tree: RegistryTree | null): GateNode[] {
   );
 }
 
+/** Transcript tag → map lane. Unknown tags are not nodes. */
+export function fileLane(kind: string): GateKind | null {
+  const k = kind.toUpperCase();
+  if (/WHY|PREFERENCE|IDEA|OBJETIVO/.test(k)) return 'why';
+  if (/WHO|SME|EXPERT/.test(k)) return 'who';
+  if (/HOW|CONSTRAINT|ARCH/.test(k)) return 'how';
+  if (/WHAT|ACTION|TODO/.test(k)) return 'what';
+  return null;
+}
+
+/** Confirmar rows from the uploaded file when the registry has no lanes yet. */
+export function gateNodesFromPoints(points: TranscriptPoint[]): GateNode[] {
+  const out: GateNode[] = [];
+  points.forEach((point, index) => {
+    const kind = fileLane(point.kind);
+    const text = point.text.trim();
+    if (!kind || text.length < 3) return;
+    out.push({
+      externalId: `${kind}-file-${index}`,
+      kind,
+      label: text.slice(0, 90),
+      statement: text,
+      verification: 'unverified',
+    });
+  });
+  const order: Record<GateKind, number> = { why: 0, who: 1, how: 2, what: 3 };
+  return out.sort(
+    (a, b) =>
+      order[a.kind] - order[b.kind] || a.externalId.localeCompare(b.externalId)
+  );
+}
+
+/**
+ * Hang file points on one WHY row so Pintar can draw them.
+ * Registry lanes win. No invented people.
+ */
+export function treeWithFilePoints(
+  tree: RegistryTree | null,
+  points: TranscriptPoint[]
+): RegistryTree | null {
+  if (listGateNodes(tree).length > 0 || points.length === 0) return tree;
+  const grouped: Record<GateKind, string[]> = {
+    why: [],
+    who: [],
+    how: [],
+    what: [],
+  };
+  for (const point of points) {
+    const lane = fileLane(point.kind);
+    const text = point.text.trim();
+    if (!lane || text.length < 3) continue;
+    grouped[lane].push(text);
+  }
+  const total =
+    grouped.why.length +
+    grouped.who.length +
+    grouped.how.length +
+    grouped.what.length;
+  if (total === 0) return tree;
+  const whyId = 'file-why-0';
+  const whyText = grouped.why[0] || 'De la reunión';
+  const artifacts: NonNullable<RegistryTree['artifacts']> = [
+    ...(tree?.artifacts ?? []),
+    {
+      id: whyId,
+      external_id: 'why-file-0',
+      kind: 'why',
+      body: { label: 'WHY', statement: whyText },
+    },
+  ];
+  grouped.why.slice(1).forEach((text, index) => {
+    artifacts.push({
+      id: `file-why-${index + 1}`,
+      external_id: `why-file-${index + 1}`,
+      kind: 'why',
+      body: { label: 'WHY', statement: text },
+    });
+  });
+  const hang = (lane: Exclude<GateKind, 'why'>, texts: string[]) => {
+    texts.forEach((text, index) => {
+      artifacts.push({
+        id: `file-${lane}-${index}`,
+        parent_id: whyId,
+        external_id: `${lane}-file-${index}`,
+        kind: lane,
+        body: { label: lane.toUpperCase(), statement: text },
+      });
+    });
+  };
+  hang('who', grouped.who);
+  hang('how', grouped.how);
+  hang('what', grouped.what);
+  return {
+    actors: tree?.actors ?? [],
+    edges: tree?.edges ?? [],
+    artifacts,
+  };
+}
+
+export function registryHasTeam(
+  tree: RegistryTree | null | undefined
+): boolean {
+  return (tree?.actors ?? []).some(
+    actor => actor.kind === 'team' && !actor.external_id.includes('smoke')
+  );
+}
+
+/** One team card from a name the person typed. Does not invent members. */
+export function treeWithNamedTeam(
+  tree: RegistryTree | null,
+  name: string
+): RegistryTree | null {
+  const trimmed = name.trim();
+  if (!trimmed || registryHasTeam(tree)) return tree;
+  return {
+    actors: [
+      ...(tree?.actors ?? []),
+      {
+        id: 'file-team-0',
+        external_id: 'team-file-0',
+        kind: 'team',
+        name: trimmed,
+      },
+    ],
+    edges: tree?.edges ?? [],
+    artifacts: tree?.artifacts ?? [],
+  };
+}
+
 export function openRequestBody(input: {
   pageId: string;
   pageUrl?: string;
@@ -2060,7 +2189,9 @@ export function paintPlanFromTree(
   );
   leftY += TITLE_H + SHAPE_GAP_Y;
 
-  if (teams.length === 0) {
+  // Demo roster only when there is no registry tree at all. An empty page
+  // must not invent Adrian Eguez.
+  if (tree == null && teams.length === 0) {
     const teamExt = 'gestion-admin';
     const people = [
       {
